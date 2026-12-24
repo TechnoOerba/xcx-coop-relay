@@ -61,11 +61,13 @@ A game that has a seat keeps its link until a new one **for the same room** is u
 its seat, asking for anything else from that address is answered `NO` (busy). So somebody on a member's path can't put
 it out unless they also hold that room's id. A game that opens another room uses a new port.
 
-A link whose game has no seat for 10 seconds is closed, and one that isn't begun within 3 seconds of `GO`. A link is good for
+A link whose game has no seat for 10 seconds is closed, and one that whose game hasn't called within 3 seconds of `GO`. A link is good for
 one seat: a game that left, was kicked or was lost asks for a new link. The relay reads 20 control messages a second from one
 game and drops the rest. Kicking doesn't keep anybody out who still has the invite: they can join again.
 
 The relay ignores a DTLS alert that comes openly (epoch 0), since anybody could have sent it; the game should do the same.
+Other forged datagrams can still spoil a link that is coming up. A game whose link breaks, or isn't up within 10 seconds,
+begins again with a new nonce; it reports a wrong invite or key only after a few tries end as refused.
 
 ## Opening a room
 

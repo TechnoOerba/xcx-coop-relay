@@ -35,4 +35,7 @@ A comment needs a line of its own. A forwarded datagram counts as 60 bytes more 
 small one costs the server as much work as a large one. When there is not enough for all, every room gets an equal part
 of what the server forwards and every player an equal part of the room's; what somebody leaves unused goes to the others.
 
+Somebody with several dozen addresses can slow down the opening of rooms, or stop it while they keep at it. Joining a room
+that is open is kept apart from that, and so is play.
+
 The log holds counts only: no addresses, no room ids, no key.

@@ -118,7 +118,7 @@ static int settings(Settings *s, const char *path) {
             while (stop_at > p && strchr(" \t", stop_at[-1])) *--stop_at = 0;
         }
         // a comment behind a value would be taken for part of it, of the key without a word
-        if (!value || strstr(value, " #") || strstr(value, "\t#") || !set(s, p, value)) {
+        if (!value || *value == '#' || strstr(value, " #") || strstr(value, "\t#") || !set(s, p, value)) {
             fprintf(stderr, "%s, line %d: not a setting, or not a value it can have\n", path, n);
             fclose(f);
             return 0;
@@ -166,17 +166,18 @@ int main(int argc, char **argv) {
     printf("listening on UDP port %u; %s\n", plat_udp_port(u),
            s.relay.key ? "games with the key can open rooms" : "no key is set, so no rooms can be opened");
     fflush(stdout);
-    int failed = 0;
+    int failed = 0, errors = 0;
     uint64_t worked = ticked;       // when the socket last did
     while (!stopping) {
         uint64_t from;
         int n = plat_udp_recv(u, &from, buf, RELAY_DATAGRAM, WAIT_MS);
         uint64_t now = now_ms();
+        errors = n < 0 ? errors + 1 : 0;
         if (n >= 0) worked = now;
         else if (now - worked >= 10000) {
             failed = 1;
             break;
-        } else rest();
+        } else if (errors > 20) rest();        // a few may be somebody's doing, and must not slow the rest down
         if (n > 0) relay_receive(r, from, buf, (size_t)n, now);
         if (now - ticked >= TICK_MS) relay_tick(r, now), ticked = now;
         if (s.log_seconds && now - told >= s.log_seconds * 1000ull) {

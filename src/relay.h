@@ -40,7 +40,8 @@ typedef struct {
     unsigned rooms_per_ip;      // opened from one network address
     unsigned connecting;        // links that are coming up, in all
     unsigned connecting_per_ip;
-    unsigned links_per_second;  // begun, in all: each costs some milliseconds of the one thread. To open rooms, a third
+    unsigned links_per_second;  // begun, in all: each costs some milliseconds of the one thread. Beside them a third as
+                                // many to open rooms
     unsigned joins_per_minute;  // links begun from one network address, with as many at once
     uint32_t room_bytes;        // forwarded per second in one room. A datagram costs 60 more than its size, at least 300
     uint32_t all_bytes;         // the same, all rooms together

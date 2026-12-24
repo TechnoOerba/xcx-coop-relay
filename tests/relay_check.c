@@ -488,18 +488,64 @@ static void test_links_a_second(void) {
     RelayConfig c = relay_defaults();
     c.links_per_second = 9;
     begin(&c);
-    unsigned begun = 0;
-    for (unsigned i = 0; i < 50; i++) begun += (unsigned)ask_only((uint64_t)(100 + i) << 16 | 1, i + 1);
-    CHECK(begun <= 9 && begun >= 3);
-    for (unsigned i = 0; i < 10; i++) run(1000), ask_only((uint64_t)(200 + i) << 16 | 1, 1);
+    CHECK(ask_only(99ull << 16 | 1, 1));
     run(2900);
-    CHECK(relay_stats(relay).connecting == 1);      // the last one; the others were silent for 3 seconds
+    CHECK(relay_stats(relay).connecting == 1);
+    // a record that doesn't call keeps nothing
+    uint8_t other[14] = {22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2}, out[RELAY_DATAGRAM];
+    Game s = {0};
+    relay_receive(relay, 99ull << 16 | 1, out, g_frame(&s, COOP_WIRE_LINK, 0, 0, 0, other, sizeof other, out), now);
+    CHECK(relay_stats(relay).connecting == 1);
     run(300);
-    CHECK(relay_stats(relay).connecting == 0);
-    begun = 0;
-    for (unsigned t = 0; t < 40; t++, run(250))
-        for (unsigned i = 0; i < 10; i++) begun += (unsigned)ask_only((uint64_t)(1000 + t * 10 + i) << 16 | 1, 1);
-    CHECK(begun >= 25 && begun <= 34);              // three a second to open rooms, for ten seconds
+    CHECK(relay_stats(relay).connecting == 0);      // it was silent for 3 seconds
+    for (unsigned i = 0; i < 20; i++) enter(100 + i, 1, i, 1);
+    run(200);
+    CHECK(relay_stats(relay).joined >= 2 && relay_stats(relay).joined <= 4);    // three a second open rooms,
+    run(3800);
+    CHECK(relay_stats(relay).joined >= 9 && relay_stats(relay).joined <= 16);   // and those that wait get their turn
+    done();
+}
+
+// Room 0 or its first player has used what others left for a while; then others want everything. Its own part must be
+// there at once. What it sends comes last in every step, when the others have spent all there is.
+static void test_no_debt(int same_room) {
+    RelayConfig c = relay_defaults();
+    c.room_bytes = same_room ? 400000 : 4000000, c.all_bytes = 4000000;
+    c.rooms_per_ip = 100, c.connecting_per_ip = 100, c.joins_per_minute = 1000, c.links_per_second = 1000;
+    begin(&c);
+    enum { ROOMS = 10 };
+    Game *g[ROOMS][3];
+    for (unsigned p = 0; p < 3; p++) {
+        for (unsigned r = 0; r < ROOMS; r++) g[r][p] = enter(1 + r, (uint16_t)(1 + p), r, !p);
+        run(800);
+    }
+    for (unsigned t = 0; t < 200; t++) {
+        for (unsigned k = 0; k < (same_room ? 15u : 80u); k++) g_say(g[0][0], 2, 1000);
+        run(50);
+    }
+    run(1000);
+    unsigned had = g[0][1]->from[1];
+    for (unsigned t = 0; t < 100; t++) {
+        if (same_room) for (unsigned k = 0; k < 60; k++) g_say(g[0][2], 2, 1000);
+        else for (unsigned r = 1; r < 5; r++) for (unsigned k = 0; k < 80; k++) g_say(g[r][0], 0, 1000);
+        // in one room 86 kB a second, less than the game's part; else 212, more than that but less than the room's
+        for (unsigned k = 0; k < (same_room ? 4u : 10u); k++) g_say(g[0][0], 2, 1000);
+        run(50);
+    }
+    CHECK(g[0][1]->from[1] - had >= (same_room ? 380u : 950u));     // of 400 and 1,000
+    done();
+}
+
+static void test_smallest_settings(void) {          // parts that come to nothing
+    RelayConfig c = relay_defaults();
+    c.room_bytes = c.all_bytes = 1;
+    begin(&c);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    enter(2, 100, 1, 0);
+    run(800);
+    for (unsigned i = 0; i < 100; i++) g_say(a, 0, 100), run(50);
+    CHECK(a->state == G_MEMBER);
     done();
 }
 
@@ -571,18 +617,23 @@ static void test_forged_alerts(void) {          // from a joiner's address, whil
     begin(&c);
     enter(1, 100, 1, 1);
     run(500);
-    for (unsigned i = 0; i < 7; i++) {
+    for (unsigned i = 0; i < 9; i++) {
         Game *b = enter(2, (uint16_t)(100 + i), 1, 0);
         while (b->state == G_ASKING) run(5);
         for (unsigned k = 0; k < 12; k++) {
-            uint8_t alert[15] = {21, 254, 253, 0, 0, 0, 0, 0, 0, 0, (uint8_t)(9 + k), 0, 2, 2, 40}, out[RELAY_DATAGRAM];
-            relay_receive(relay, b->address, out, g_frame(b, COOP_WIRE_LINK, 0, 0, 0, alert, sizeof alert, out), now);
+            // an open alert; one behind another record; an empty one of an epoch there is not
+            static const uint8_t bad[3][29] = {{21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 99, 0, 2, 2, 40},
+                {23, 254, 253, 0, 1, 0, 0, 0, 0, 0, 98, 0, 1, 0, 21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 97, 0, 2, 2, 40},
+                {22, 254, 253, 0, 5, 0, 0, 0, 0, 0, 96, 0, 0}};
+            uint8_t out[RELAY_DATAGRAM];
+            size_t n = i % 3 == 0 ? 15 : i % 3 == 1 ? 29 : 13;
+            relay_receive(relay, b->address, out, g_frame(b, COOP_WIRE_LINK, 0, 0, 0, bad[i % 3], n, out), now);
             run(5);
         }
         run(500);
         CHECK(b->state == G_MEMBER);
         if (b->state == G_MEMBER) g_leave(b);
-        run(6000);
+        run(9000);
     }
     done();
 }
@@ -652,6 +703,9 @@ int main(int argc, char **argv) {
     test_all_rooms_budget();
     test_joining_can_not_be_blocked();
     test_links_a_second();
+    test_no_debt(0);
+    test_no_debt(1);
+    test_smallest_settings();
     test_tiny_and_greedy();
     test_control_flood();
     test_forged_alerts();

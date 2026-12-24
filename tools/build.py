@@ -90,10 +90,11 @@ def over_sockets(server, check):
     conf.write_text('# made by the tests\nlisten = 127.0.0.1\nport = 0\nkey = a key for the tests\n'
                     'log_seconds = 1\nroom_kilobytes_per_second = 1000000\nall_kilobytes_per_second = 1000000\n')
     bad = ROOT / 'build' / 'bad.conf'
-    bad.write_text('port = 1\nkey = short\n')
-    r = subprocess.run([str(server), str(bad)], capture_output=True, text=True)
-    if r.returncode != 2 or 'line 2' not in r.stderr or 'short' in r.stderr:
-        sys.exit(f'a bad settings file: {r.returncode} {r.stderr}')
+    for key in ('short', 'longenough # a comment', '# put the key here', 'x' * 600):
+        bad.write_text(f'port = 1\nkey = {key}\n')
+        r = subprocess.run([str(server), str(bad)], capture_output=True, text=True, timeout=10)
+        if r.returncode != 2 or 'line 2' not in r.stderr or key in r.stderr:
+            sys.exit(f'a bad settings file: {r.returncode} {r.stderr}')
     p = subprocess.Popen([str(server), str(conf)], stdout=subprocess.PIPE, text=True)
     try:
         port = re.search(r'port (\d+)', p.stdout.readline())[1]

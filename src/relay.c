@@ -19,7 +19,7 @@ enum {
     BUCKETS = 4096,             // of the connections, by address
     COST_MORE = 60,             // what a datagram costs beside its bytes: headers below ours, and
     COST_LEAST = 300,           // the work of sending it, which a tiny one takes as much of as a full one
-    SAYS_PER_SECOND = 20,       // control messages of one game, with twice as many at once
+    SAYS_PER_SECOND = 20,       // control messages of one game
 };
 
 // So many a second, with a second's worth at once. What one spends may take it below 0.
@@ -42,7 +42,8 @@ typedef struct {
 typedef struct {
     CoopLink *link;
     uint8_t service;
-    uint8_t begun;              // its game has sent something for it
+    uint8_t called;             // its game has called
+    uint8_t begun;              // and the exchange goes on
     uint64_t nonce, opened;
     Room *room;
 } Side;
@@ -73,7 +74,7 @@ struct Relay {
     Conn *bucket[BUCKETS];
     Joiner joiner[JOINERS];
     Bucket all;
-    Bucket begin[2];            // links begun: for RELAY_JOIN, for RELAY_CREATE
+    Bucket begin[2];            // exchanges begun: for RELAY_JOIN, for RELAY_CREATE
     int64_t cost;               // of what the hub sent since this was set to 0
     unsigned creating;          // of stats.connecting, those that would open a room
     uint32_t sequence;
@@ -101,6 +102,10 @@ static void refill(Bucket *b, uint64_t per_second, uint64_t now) {
         b->filled += (more * 1000 + per_second - 1) / per_second;   // the time those took; the rest counts next time
     }
     if (b->left > (int64_t)per_second) b->left = (int64_t)per_second;
+}
+
+static void spend(Bucket *b, int64_t cost, int64_t per_second) {
+    b->left = b->left - cost < -per_second ? -per_second : b->left - cost;
 }
 
 static uint32_t ip_of(uint64_t address) { return (uint32_t)(address >> 16); }
@@ -262,7 +267,7 @@ static void promote(Conn *c) {
     c->now = c->coming;
     memset(&c->coming, 0, sizeof c->coming);
     c->heard = c->seated = c->relay->now, c->had_seat = 0;
-    c->share = (Bucket){0}, c->says = (Bucket){.left = 2 * SAYS_PER_SECOND, .filled = c->relay->now};
+    c->share = (Bucket){0}, c->says = (Bucket){.left = SAYS_PER_SECOND, .filled = c->relay->now};
     c->relay->creating -= c->now.service == RELAY_CREATE;
     c->relay->stats.connecting--, c->relay->stats.links++, c->relay->stats.joined++;
 }
@@ -274,7 +279,7 @@ static void settle(Conn *c) {
     if (state == COOP_LINK_UP && may_replace(c, c->coming.service, c->coming.room)) promote(c);
     else if (state == COOP_LINK_UP) give_up(c);
     else if (state >= COOP_LINK_REFUSED ||
-             c->relay->now >= c->coming.opened + (c->coming.begun ? CONNECT_MS : SILENT_MS)) {
+             c->relay->now >= c->coming.opened + (c->coming.called ? CONNECT_MS : SILENT_MS)) {
         // Somebody who guesses at the relay key pays four joins for each guess. Nobody can guess a room id, and a joiner
         // whose link somebody else spoiled should not pay.
         for (int k = 0; state == COOP_LINK_REFUSED && c->coming.service == RELAY_CREATE && k < 3; k++)
@@ -297,14 +302,21 @@ static uint64_t cookie(const Relay *r, uint64_t from, const uint8_t *ask, uint64
     return v ? v : 1;
 }
 
-// Room for one more link that is coming up. Asking for a room's link takes its name, which only the invited know;
-// anybody can ask to open one. So those may hold half of the places, and use a third of the work, and no more.
-static int may_begin(Relay *r, unsigned service) {
+// Whether there is a place for one more link that is coming up. Asking for a room's link takes its name, which only the
+// invited know; anybody can ask to open one. So those may hold half of the places, and use a third of the work (may_work).
+static int may_begin(const Relay *r, unsigned service) {
     unsigned most = r->config.connecting;
-    if (r->stats.connecting >= most || (service == RELAY_CREATE && r->creating >= (most + 1) / 2)) return 0;
+    return r->stats.connecting < most && (service != RELAY_CREATE || r->creating < (most + 1) / 2);
+}
+
+// Whether the exchange of a link may begin now: it is what costs the server time. If not, nothing is lost: the game
+// calls again in half a second.
+static int may_work(Relay *r, unsigned service) {
     Bucket *b = &r->begin[service == RELAY_CREATE];
     refill(b, service == RELAY_CREATE ? (r->config.links_per_second + 2) / 3 : r->config.links_per_second, r->now);
-    return b->left > 0;
+    if (b->left <= 0) return 0;
+    b->left--;
+    return 1;
 }
 
 static unsigned connecting_from(const Relay *r, uint32_t ip4) {
@@ -376,7 +388,6 @@ static void ask(Relay *r, uint64_t from, const uint8_t *body, size_t size) {
     }
     c->coming = (Side){.link = l, .service = (uint8_t)service, .nonce = nonce, .opened = r->now, .room = room};
     r->stats.connecting++, r->creating += service == RELAY_CREATE;
-    r->begin[service == RELAY_CREATE].left--;
     say(r, from, go, sizeof go);
 }
 
@@ -501,15 +512,37 @@ static void inside(Conn *c, const uint8_t *message, size_t size) {
     else c->relay->stats.malformed++;
 }
 
+// Whether every record in it is one that a link takes: whole and not empty, of the exchange when it is open (epoch 0), of
+// any kind when it is protected (epoch 1). An open alert can be anybody's and would end a link that is coming up. What
+// passes may still be forged; a game whose link was spoiled asks again.
+static int records(const uint8_t *p, size_t size) {
+    enum { HEADER = 13 };
+    while (size) {
+        if (size < HEADER) return 0;
+        size_t n = HEADER + ((size_t)p[11] << 8 | p[12]);
+        unsigned epoch = p[3] << 8 | p[4];
+        if (n > size || n == HEADER || epoch > 1 || p[0] < 20 || p[0] > 23 || (!epoch && p[0] != 20 && p[0] != 22)) return 0;
+        p += n, size -= n;
+    }
+    return 1;
+}
+
 static void link_in(Conn *c, const uint8_t *record, size_t size) {
     uint8_t message[COOP_LINK_MESSAGE];
-    // An open alert (epoch 0) can be anybody's, and would end a link that is coming up. Ours are ignored too: a link that
-    // fails at the game's end runs out of time here.
-    if (size < 13 || (record[0] == 21 && !record[3] && !record[4])) return;
+    if (!records(record, size)) {
+        c->relay->stats.malformed++;
+        return;
+    }
     size_t n = c->now.link ? coop_link_receive(c->now.link, record, size, c->relay->now, message) : 0;
     if (!n && c->coming.link) {
         const CoopLink *coming = c->coming.link;
-        c->coming.begun = 1;
+        if (!c->coming.begun) {
+            // It begins with the game's call (a ClientHello), which costs work from here on.
+            if (record[0] != 22 || size < 14 || record[13] != 1) return;
+            c->coming.called = 1;
+            if (!may_work(c->relay, c->coming.service)) return;
+            c->coming.begun = 1;
+        }
         n = coop_link_receive(c->coming.link, record, size, c->relay->now, message);
         settle(c);
         if (c->now.link != coming) return;
@@ -547,9 +580,11 @@ void relay_receive(Relay *r, uint64_t from, const uint8_t *datagram, size_t size
     Room *room = c->now.room;
     unsigned roster = coop_hub_roster(&room->hub), members = 0;
     for (unsigned i = 0; i < COOP_MAX_PEERS; i++) members += roster >> i & 1;
+    if (!members) members = 1;
     uint32_t part = r->config.all_bytes / r->stats.rooms;
     if (part > r->config.room_bytes) part = r->config.room_bytes;
-    refill(&c->share, part / (members ? members : 1), r->now);
+    if (part < members) part = members;
+    refill(&c->share, part / members, r->now);
     refill(&room->most, r->config.room_bytes, r->now);
     refill(&room->share, part, r->now);
     refill(&r->all, r->config.all_bytes, r->now);
@@ -559,7 +594,9 @@ void relay_receive(Relay *r, uint64_t from, const uint8_t *datagram, size_t size
     }
     r->cost = 0;
     coop_hub_receive(&room->hub, from, datagram, size, r->now);
-    c->share.left -= r->cost, room->most.left -= r->cost, room->share.left -= r->cost, r->all.left -= r->cost;
+    room->most.left -= r->cost, r->all.left -= r->cost;
+    // What somebody took of the others' leavings is not a debt: a second later its own part is there again.
+    spend(&c->share, r->cost, part / members), spend(&room->share, r->cost, part);
 }
 
 // ----
