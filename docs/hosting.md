@@ -22,7 +22,7 @@ The commands below are for Debian 12 and Ubuntu 22.04 or newer, as root (put `su
 
 ```sh
 apt install -y clang python3 git
-git clone <this repository> coop-relay
+git clone https://github.com/TechnoOerba/xcx-coop-relay coop-relay
 cd coop-relay
 python3 tools/build.py --test
 install -m 755 build/coop-relay /usr/local/bin/coop-relay
@@ -108,8 +108,8 @@ Measured with the game on open ground, walking around, a Skell boarded, one play
 
 | Players in the room | Usually | One second in twenty is above | Busiest second | An hour |
 |---|---|---|---|---|
-| 2 | 30 to 36 kB a second | 47 to 55 | 116 | about 130 MB |
-| 3 | 62 kB a second | 111 | 224 | about 225 MB |
+| 2 | 26 to 38 kB a second | 46 to 60 | 116 | about 140 MB |
+| 3 | 59 to 68 kB a second | 104 to 119 | 224 | about 245 MB |
 
 That is what the server sends. It receives as much again, and each datagram adds 28 bytes on the network, some 5 to 10
 percent. Four players and a large fight have not been measured: expect more. Most providers count only what is sent, so

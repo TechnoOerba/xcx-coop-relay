@@ -1,10 +1,10 @@
 {
  "repository": "jmars125/xcx-recomp",
- "commit": "c97e815a6e86f5e65ce90c0291c4780c778c179c",
+ "commit": "f59f92f87adb0fd5ce3cb2fdeb0752005a4300f0",
  "files": {
   "LICENSE": "63833cc1eff937e4c66cfd07be2d373499b1c6390361dcc3ebade17391021495",
   "runtime/coop_hub.c": "c42cb60dc1396031782ceb406ac79f92e9e7bc8eecda31757d9df18313c10e27",
-  "runtime/coop_hub.h": "ab4e1ff0ca5746fafca1b72e15cadf1a3221f30615628e88c836cc07b2a8364e",
+  "runtime/coop_hub.h": "591102dad6f6bd5eea033e10d75daa257ad047929f12322f6532442f07f61960",
   "runtime/coop_wire.c": "51d121ca8a8809616b76d13020bb70aaf40361a16da603ce8a08619749ced53b",
   "runtime/coop_wire.h": "4cea66bbfdbce6b07d6ba7bc2c0150e66484702573449749bc8ad6eacce172c1",
   "runtime/coop_link.c": "2be72d55bcd99d0177e337135a69cea38ce35c75c83c58f219580cb5820ec8c6",

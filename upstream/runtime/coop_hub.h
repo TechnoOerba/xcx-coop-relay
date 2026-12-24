@@ -131,8 +131,8 @@ typedef void (*CoopHubSend)(void *context, uint64_t to, const uint8_t *datagram,
 
 typedef struct {
     uint8_t capacity;        // seats, 2 to COOP_MAX_PEERS
-    uint8_t confirm_seats;   // 1: a joiner's seat is provisional until coop_hub_seat (a backend whose hub runs in
-                             // the creator's game and can tell that the pair link is up)
+    uint8_t confirm_seats;   // 1: a joiner's seat is provisional until coop_hub_seat (dtls: the hub
+                             // runs in the creator's game and sees the pair link; relay: the creator says it)
     uint8_t challenge;       // 1: a HELLO takes a seat only with the cookie its address was sent, so a HELLO with a
                              // made-up source address takes none (every backend that reads from a network)
     uint64_t host_mask;      // with confirm_seats, not 0: addresses equal under this mask are one host, which may

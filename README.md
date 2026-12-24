@@ -10,8 +10,8 @@ copies of the game have played through a server on the same computer; two comput
 - [docs/hosting.md](docs/hosting.md): running one for your friends or for everybody, from an empty rented machine.
 - [docs/protocol.md](docs/protocol.md): how a game talks to it.
 - `src/relay.c`: all of the server but the socket. `src/main.c`: the socket and the settings.
-- `upstream/`: the hub, the datagram, the link and Mbed TLS, unmodified from xcx-recomp. `python tools/upstream.py`
-  checks that they are.
+- `upstream/`: the hub, the datagram, the link and Mbed TLS, unmodified from xcx-recomp's branch with the `relay`
+  backend. `python tools/upstream.py` checks that they are.
 - `python tools/build.py --test` builds the server and runs the tests. It needs clang and Python, and no game files.
 
 ## Settings
@@ -42,3 +42,8 @@ Somebody with several dozen addresses can slow down the opening of rooms, or sto
 that is open is kept apart from that, and so is play.
 
 The log holds counts only: no addresses, no room ids, no key.
+
+## License
+
+[MIT](LICENSE). The files under `upstream/` keep their own: xcx-recomp's is MIT too ([LICENSE](upstream/LICENSE)), and Mbed
+TLS is used under Apache 2.0 ([LICENSE](upstream/deps/mbedtls/LICENSE)).

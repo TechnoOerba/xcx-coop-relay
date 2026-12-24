@@ -1,1 +1,3 @@
-deploy/* text eol=lf
+# The same bytes on every system: upstream/pins.json holds the hashes of what is under upstream/.
+* text=auto eol=lf
+upstream/** -text
