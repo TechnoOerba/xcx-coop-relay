@@ -1,0 +1,8 @@
+# Settings of the co-op relay (README.md, "Settings"). Copy this to /etc/coop-relay.conf, readable by root only.
+# A comment needs a line of its own.
+
+# What a player needs to open rooms here, 8 to 64 characters. Joiners don't need it. The server opens no rooms without
+# one, so put yours in place of this line and take the # away:
+# key = 
+
+port = 26900

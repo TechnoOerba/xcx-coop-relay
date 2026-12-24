@@ -4,8 +4,10 @@ A small server for co-op rooms of [xcx-recomp](https://github.com/jmars125/xcx-r
 other directly, because nobody can open a port. It runs the hub of many rooms in one process and forwards what the games
 send each other, which it can't read. It is piece 13 of the co-op plan, xcx-recomp#396.
 
-**Status:** the server and its tests. The game can't use it yet: the game's side, the `relay` backend, comes next.
+**Status:** the server and its tests. The game's side, the `relay` backend, is on its way into xcx-recomp. Two and three
+copies of the game have played through a server on the same computer; two computers have not been tried.
 
+- [docs/hosting.md](docs/hosting.md): running one for your friends or for everybody, from an empty rented machine.
 - [docs/protocol.md](docs/protocol.md): how a game talks to it.
 - `src/relay.c`: all of the server but the socket. `src/main.c`: the socket and the settings.
 - `upstream/`: the hub, the datagram, the link and Mbed TLS, unmodified from xcx-recomp. `python tools/upstream.py`
@@ -26,7 +28,7 @@ send each other, which it can't read. It is piece 13 of the co-op plan, xcx-reco
 | `joins_per_minute` | 20 | Joins from one network address |
 | `joining_at_once` | 256 | Joins under way in all; those that open rooms may be half of them |
 | `links_per_second` | 30 | Joins begun in all, a third as many again to open rooms. Each takes some milliseconds of the server |
-| `room_kilobytes_per_second` | 4000 | What one room may forward. A placeholder until it is measured with the game |
+| `room_kilobytes_per_second` | 1000 | What one room may forward. Three players exploring together reached 224 in their busiest second ([how much traffic](docs/hosting.md#how-much-traffic)) |
 | `all_kilobytes_per_second` | 12000 | What all rooms together may forward: a cap on the server's traffic, but for the small messages of joining and staying |
 | `close_empty_after_minutes` | 120 | When a room whose creator is alone is closed |
 | `reopen_seconds` | 0 | How long a room whose creator left waits for another player to open it again. 0: the room is over at once. No game can open one again yet, so anything else only keeps joiners waiting; 60 is meant for when they can |

@@ -1,0 +1,43 @@
+# The co-op relay as a systemd service (docs/hosting.md). Needs systemd 247 or newer: Debian 11, Ubuntu 22.04.
+[Unit]
+Description=Co-op relay for xcx-recomp
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The settings hold the key: the file stays root's, and the server gets a copy that only it can read.
+LoadCredential=relay.conf:/etc/coop-relay.conf
+ExecStart=/usr/local/bin/coop-relay ${CREDENTIALS_DIRECTORY}/relay.conf
+Restart=on-failure
+RestartSec=2
+
+# It needs one UDP socket and nothing else of the system.
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryDenyWriteExecute=yes
+MemoryMax=256M
+TasksMax=16
+LockPersonality=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

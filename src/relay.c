@@ -700,7 +700,7 @@ void relay_tick(Relay *r, uint64_t now_ms) {
 
 RelayConfig relay_defaults(void) {
     return (RelayConfig){.rooms = 64, .rooms_per_ip = 4, .connecting = 256, .connecting_per_ip = 4, .links_per_second = 30,
-                         .joins_per_minute = 20, .room_bytes = 4000000, .all_bytes = 12000000, .loss_ms = 10000, .hold_ms = 5000,
+                         .joins_per_minute = 20, .room_bytes = 1000000, .all_bytes = 12000000, .loss_ms = 10000, .hold_ms = 5000,
                          .alone_ms = 2 * 60 * 60 * 1000};
 }
 
