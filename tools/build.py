@@ -20,7 +20,8 @@ UP = ROOT / 'upstream'
 sys.path.insert(0, str(ROOT / 'tools'))
 import upstream  # noqa: E402
 
-WARN = ['-Wall', '-Wextra', '-Werror', '-Wno-c23-extensions']
+# c2x, not c23: clang 14 of Debian 12 and Ubuntu 22.04 only knows the older name, and newer ones take both.
+WARN = ['-Wall', '-Wextra', '-Werror', '-Wno-c2x-extensions']
 CORE = [ROOT / 'src' / 'relay.c', *(UP / 'runtime' / f'coop_{n}.c' for n in ('hub', 'wire', 'link'))]
 SERVER = [ROOT / 'src' / 'main.c', UP / 'runtime' / 'platform' / 'udp.c']
 INCLUDE = [f'-I{d}' for d in (ROOT / 'src', UP / 'runtime', UP / 'deps/mbedtls', UP / 'deps/mbedtls/pristine/include')]
