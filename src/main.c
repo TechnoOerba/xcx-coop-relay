@@ -35,6 +35,10 @@ static uint64_t now_ms(void) {
 static void rest(void) { nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL); }
 #endif
 
+#ifndef RELAY_VERSION
+#define RELAY_VERSION "unreleased"
+#endif
+
 enum { TICK_MS = 50, WAIT_MS = 20, SOCKET_BUFFER = 8 << 20 };
 
 static volatile sig_atomic_t stopping;
@@ -146,8 +150,12 @@ int main(int argc, char **argv) {
     static uint8_t buf[RELAY_DATAGRAM + 1];
     static Settings s;
     s.relay = relay_defaults(), s.port = 26900, s.log_seconds = 60;
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        printf("coop-relay %s\n", RELAY_VERSION);
+        return 0;
+    }
     if (argc != 2) {
-        fprintf(stderr, "usage: coop-relay SETTINGS-FILE\n");
+        fprintf(stderr, "usage: coop-relay SETTINGS-FILE, or coop-relay --version\n");
         return 2;
     }
     if (!settings(&s, argv[1])) return 2;

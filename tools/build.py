@@ -2,16 +2,21 @@
 
     python tools/build.py            the server, into build/
     python tools/build.py --test     the tests as well, and runs them
+    python tools/build.py --release 1.2.3    the same with that version in it, and packs it into dist/
     python tools/build.py --linux SYSROOT    a Linux x86-64 server from another system
 
 The compiler is clang: XCX_CLANG, or the one on PATH.
 """
 import argparse
+import io
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -57,12 +62,16 @@ def build(name, sources, extra=(), linux=None, libs=()):
 def main():
     ap = argparse.ArgumentParser(description='Builds the relay server and its tests.')
     ap.add_argument('--test', action='store_true')
+    ap.add_argument('--release', metavar='VERSION')
     ap.add_argument('--linux', metavar='SYSROOT')
     a = ap.parse_args()
+    if a.release and (a.linux or not re.fullmatch(r'\d+\.\d+\.\d+', a.release)):
+        sys.exit('--release takes a version like 1.2.3, and not together with --linux')
     upstream.check()
-    server = build('coop-relay', [*SERVER, *CORE], linux=a.linux)
+    extra = [f'-DRELAY_VERSION="{a.release}"', '-s', '-Wno-unused-command-line-argument'] if a.release else ()
+    server = build('coop-relay', [*SERVER, *CORE], linux=a.linux, extra=extra)
     print(server)
-    if a.test:
+    if a.test or a.release:
         socket_check = build('udp_check', [ROOT / 'tests' / 'udp_check.c', UP / 'runtime/platform/udp.c', *CORE],
                              linux=a.linux)
         check = build('relay_check', [ROOT / 'tests' / 'relay_check.c', *CORE], linux=a.linux)
@@ -74,6 +83,41 @@ def main():
             if r.returncode:
                 sys.exit(f'the tests failed ({r.returncode})')
         over_sockets(server, socket_check)
+    if a.release:
+        print(pack(server, a.release))
+
+
+def pack(server, version):
+    """What somebody needs to run the server, in one folder. The names have no version in them, so that the hosting
+    guide can link to the newest."""
+    said = subprocess.run([str(server), '--version'], capture_output=True, text=True).stdout.strip()
+    if said != f'coop-relay {version}':
+        sys.exit(f'the server says it is {said!r}')
+    windows = os.name == 'nt'
+    page = f'https://github.com/TechnoOerba/xcx-coop-relay/blob/v{version}'
+    readme = (f'Co-op relay {version}, a server for co-op rooms of xcx-recomp.\n\n'
+              f'How to run it: {page}/docs/hosting.md\nIts settings:  {page}/README.md#settings\n\n'
+              'The folder licenses has the license of the server and those of the parts it is built from.\n')
+    files = [(server.name, server.read_bytes()), ('README.txt', readme.encode())]
+    files += [(f'deploy/{f.name}', f.read_bytes()) for f in sorted((ROOT / 'deploy').iterdir())]
+    files += [('licenses/coop-relay.txt', (ROOT / 'LICENSE').read_bytes()),
+              ('licenses/xcx-recomp.txt', (UP / 'LICENSE').read_bytes()),
+              ('licenses/mbedtls.txt', (UP / 'deps/mbedtls/LICENSE').read_bytes())]
+    dist = ROOT / 'dist'
+    dist.mkdir(exist_ok=True)
+    if windows:
+        out = dist / 'coop-relay-windows-x86_64.zip'
+        with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+            for name, data in files:
+                z.writestr(f'coop-relay/{name}', data)
+        return out
+    out = dist / f'coop-relay-linux-{platform.machine()}.tar.gz'
+    with tarfile.open(out, 'w:gz') as t:
+        for name, data in files:
+            info = tarfile.TarInfo(f'coop-relay/{name}')
+            info.size, info.mode = len(data), 0o755 if name == server.name else 0o644
+            t.addfile(info, io.BytesIO(data))
+    return out
 
 
 def memory_checked(linux):
