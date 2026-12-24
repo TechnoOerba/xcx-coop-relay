@@ -12,6 +12,8 @@ copies of the game have played through a server on the same computer; two comput
 - `src/relay.c`: all of the server but the socket. `src/main.c`: the socket and the settings.
 - `upstream/`: the hub, the datagram, the link and Mbed TLS, unmodified from xcx-recomp's branch with the `relay`
   backend. `python tools/upstream.py` checks that they are.
+- [Releases](https://github.com/TechnoOerba/xcx-coop-relay/releases): the server for Linux (x86-64 and ARM) and Windows,
+  built by GitHub from this source (`.github/workflows/build.yml`).
 - `python tools/build.py --test` builds the server and runs the tests. It needs clang and Python, and no game files.
 
 ## Settings

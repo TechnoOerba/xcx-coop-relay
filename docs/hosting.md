@@ -18,15 +18,20 @@ The commands below are for Debian 12 and Ubuntu 22.04 or newer, as root (put `su
 
 ## Setting it up
 
-**1. Build it.**
+**1. Download it.** This takes the newest [release](https://github.com/TechnoOerba/xcx-coop-relay/releases) for the
+machine's processor (x86-64 or ARM) and checks that it arrived whole:
 
 ```sh
-apt install -y clang python3 git
-git clone https://github.com/TechnoOerba/xcx-coop-relay coop-relay
-cd coop-relay
-python3 tools/build.py --test
-install -m 755 build/coop-relay /usr/local/bin/coop-relay
+apt install -y curl
+NAME=coop-relay-linux-$(uname -m).tar.gz
+FROM=https://github.com/TechnoOerba/xcx-coop-relay/releases/latest/download
+curl -fLO $FROM/$NAME && curl -fLO $FROM/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+tar xzf $NAME && cd coop-relay
+install -m 755 coop-relay /usr/local/bin/coop-relay
 ```
+
+`sha256sum` should say `OK`. To build it yourself instead, see [Building it](#building-it).
 
 **2. Give it its settings.** The key is what somebody needs to open rooms here; this makes a random one and shows it:
 
@@ -120,13 +125,29 @@ percent. Four players and a large fight have not been measured: expect more. Mos
 
 ## Updating
 
-```sh
-cd coop-relay && git pull && python3 tools/build.py --test
-install -m 755 build/coop-relay /usr/local/bin/coop-relay
-systemctl restart coop-relay
-```
+Do step 1 of [Setting it up](#setting-it-up) again, then `systemctl restart coop-relay`. `coop-relay --version` says
+which version is there. The settings stay.
 
 A new version of the game may need a new version of the server. When the two don't fit, nobody can open or join a room.
+
+## Building it
+
+In place of the download in step 1, with the same result:
+
+```sh
+apt install -y clang python3 git
+git clone https://github.com/TechnoOerba/xcx-coop-relay coop-relay
+cd coop-relay
+python3 tools/build.py --test
+install -m 755 build/coop-relay /usr/local/bin/coop-relay
+```
+
+## On Windows
+
+The release has a Windows package too, for a server on a computer of your own. Unpack it, copy
+`deploy\relay.conf.example` to `relay.conf` beside `coop-relay.exe`, put your key in it, and run
+`.\coop-relay.exe relay.conf` in a terminal in that folder. It runs until you close the window. UDP port 26900 has to be
+open to the internet, in the Windows firewall and in the router.
 
 ## Taking it away
 
