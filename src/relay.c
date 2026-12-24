@@ -382,7 +382,7 @@ static void ask(Relay *r, uint64_t from, const uint8_t *body, size_t size) {
         if (!c) return;
         c->address = from, c->relay = r;
     }
-    CoopLinkConfig link = {.self = SELF, .peer = GAME, .generation = (uint16_t)service,
+    CoopLinkConfig link = {.self = SELF, .peer = GAME, .creator = SELF, .generation = (uint16_t)service,
                            .secret = room ? room->secret : r->open_secret, .secret_size = RELAY_SECRET,
                            .send = link_out, .random = r->config.random, .context = c};
     CoopLink *l = coop_link_open(&link, r->now);

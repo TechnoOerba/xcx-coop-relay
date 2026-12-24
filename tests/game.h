@@ -233,8 +233,8 @@ static inline void g_receive(Game *g, const uint8_t *datagram, size_t size, uint
             if (g->key) relay_key_secret(g->key, secret);
             else memcpy(secret, g->secret, sizeof secret);
             secret[0] ^= g->wrong_secret;
-            CoopLinkConfig c = {.self = 2, .peer = 1, .generation = g->key ? RELAY_CREATE : RELAY_JOIN, .secret = secret,
-                                .secret_size = 32, .send = g_link_out, .random = g->random, .context = g};
+            CoopLinkConfig c = {.self = 2, .peer = 1, .creator = 1, .generation = g->key ? RELAY_CREATE : RELAY_JOIN,
+                                .secret = secret, .secret_size = 32, .send = g_link_out, .random = g->random, .context = g};
             g->link = coop_link_open(&c, now);
             g->state = G_LINKING;
             coop_link_tick(g->link, now);

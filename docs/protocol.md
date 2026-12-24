@@ -91,9 +91,11 @@ A link is good for one seat in each generation of its room: a game that left, wa
 The relay reads 20 control messages a second from one game and drops the rest. Kicking doesn't keep anybody out who still
 has the invite: they can join again.
 
-The relay ignores a DTLS alert that comes openly (epoch 0), since anybody could have sent it; the game should do the same.
-Other forged datagrams can still spoil a link that is coming up. A game whose link breaks, or isn't up within 10 seconds,
-begins again with a new nonce; it reports a wrong invite or key only after a few tries end as refused.
+The relay ignores a DTLS alert that comes openly (epoch 0), since anybody could have sent it. The game can't: the relay's
+word that the secret or key is another one is such an alert. So a game whose link is refused tries once more, from a new
+port and with a new nonce, and believes the second refusal. (More tries would use up the joins of its address.) Other forged
+datagrams can still spoil a link that is coming up. A game whose link breaks, or isn't up within 10 seconds, begins again
+the same way.
 
 ## Opening a room
 
@@ -150,7 +152,7 @@ Drop or delay, as anywhere; see addresses, sizes and which of a relay's rooms a 
 or repeat a control message, or read the game (but see the relay key, above). A forwarded datagram with a made-up source is dropped by the receiver's pair
 link.
 Somebody who has the room id and controls a joiner's path can pose as the relay to it. They could then tell two joiners that
-the other one is the creator. So the creator's peer id has to be part of the password of the pair links, which is a change
-to xcx-recomp's `coop_link.c` that this server doesn't need for itself.
+the other one is the creator. So the creator's peer id is part of the password of the pair links (xcx-recomp's
+`coop_link.c`). On a link to the relay, which uses the same code, the relay stands in its place: 1.
 
 [hub.md]: https://github.com/jmars125/xcx-recomp/blob/master/docs/sim-online/hub.md

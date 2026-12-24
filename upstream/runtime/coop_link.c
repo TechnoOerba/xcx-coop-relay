@@ -65,14 +65,15 @@ static int link_timer_get(void *context) {
 
 // The password of the key exchange: the secret together with who the two are. Every pair of a room uses the same
 // secret, so without the ids someone between the members could connect one's link for peer A to another's for peer B,
-// or to its own, and both ends would come up.
+// or to its own, and both ends would come up. Without the creator, a false hub that the creator doesn't run could tell
+// two joiners that the other one is the creator, and each would take its seat from the wrong member.
 static int password(const CoopLinkConfig *c, uint8_t out[32]) {
-    static const char label[] = "xcx co-op pair link 1";
+    static const char label[] = "xcx co-op pair link 2";
     uint8_t low = c->self < c->peer ? c->self : c->peer, high = c->self < c->peer ? c->peer : c->self;
-    uint8_t text[sizeof label + 4 + COOP_LINK_SECRET_MAX];
+    uint8_t text[sizeof label + 5 + COOP_LINK_SECRET_MAX];
     size_t n = sizeof label;
     memcpy(text, label, sizeof label);
-    text[n++] = low, text[n++] = high;
+    text[n++] = low, text[n++] = high, text[n++] = c->creator;
     text[n++] = (uint8_t)c->generation, text[n++] = (uint8_t)(c->generation >> 8);
     memcpy(text + n, c->secret, c->secret_size);
     int bad = mbedtls_sha256(text, n + c->secret_size, out, 0);
@@ -82,8 +83,8 @@ static int password(const CoopLinkConfig *c, uint8_t out[32]) {
 
 static int valid(const CoopLinkConfig *c) {
     return c->self >= 1 && c->self <= COOP_MAX_PEERS && c->peer >= 1 && c->peer <= COOP_MAX_PEERS &&
-           c->self != c->peer && c->secret && c->secret_size && c->secret_size <= COOP_LINK_SECRET_MAX && c->send &&
-           c->random;
+           c->self != c->peer && c->creator >= 1 && c->creator <= COOP_MAX_PEERS && c->secret && c->secret_size &&
+           c->secret_size <= COOP_LINK_SECRET_MAX && c->send && c->random;
 }
 
 CoopLink *coop_link_open(const CoopLinkConfig *config, uint64_t now_ms) {

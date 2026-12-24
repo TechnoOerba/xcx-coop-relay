@@ -24,12 +24,13 @@ enum {
 enum {
     COOP_LINK_CONNECTING = 1,
     COOP_LINK_UP,
-    COOP_LINK_REFUSED,   // the other side holds another secret, or another view of who the two are
+    COOP_LINK_REFUSED,   // the other side holds another secret, or another view of who the two or the creator are
     COOP_LINK_BROKEN,    // no answer in time, or an exchange that could not be finished. Another link may work
 };
 
 typedef struct {
     uint8_t self, peer;        // peer ids, 1 to COOP_MAX_PEERS. The lower one waits, the higher one calls
+    uint8_t creator;           // the peer id of the room's creator, as this end knows it
     uint16_t generation;       // the room's
     const void *secret;        // read during coop_link_open only
     size_t secret_size;        // 1 to COOP_LINK_SECRET_MAX
