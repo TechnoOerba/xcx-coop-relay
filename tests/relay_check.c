@@ -1,0 +1,416 @@
+// src/relay.c with stand-in games on a made-up network: no socket, no clock. Prints one line per check that fails.
+#include <stdio.h>
+#include <time.h>
+
+#include "game.h"
+
+static int failures, checks;
+#define CHECK(x) (checks++, (x) ? (void)0 : (void)(failures++, printf("line %d: %s\n", __LINE__, #x)))
+
+static uint64_t seed = 1;
+static uint32_t rnd(void) {
+    seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+    return (uint32_t)(seed >> 16);
+}
+static int fake_random(void *out, size_t n) {
+    for (size_t i = 0; i < n; i++) ((uint8_t *)out)[i] = (uint8_t)rnd();
+    return 1;
+}
+
+typedef struct {
+    int up;                     // to the relay
+    uint64_t address, at;
+    size_t size;
+    uint8_t bytes[RELAY_DATAGRAM + 8];
+} Packet;
+
+enum { PACKETS = 30000, GAMES = 400 };
+static Packet net[PACKETS];
+static unsigned count, lost_in_a_hundred, twice_in_a_hundred, late_ms, longest;
+static uint64_t now, open_control_out;
+static Relay *relay;
+static Game *game[GAMES];
+static unsigned games;
+
+static void post(int up, uint64_t address, const uint8_t *d, size_t n) {
+    if (n > longest) longest = (unsigned)n;
+    for (int again = rnd() % 100 < twice_in_a_hundred; again >= 0; again--) {
+        if (rnd() % 100 < lost_in_a_hundred || count == PACKETS || n > sizeof net[0].bytes) continue;
+        Packet *p = &net[count++];
+        p->up = up, p->address = address, p->size = n, p->at = now + 5 + (late_ms ? rnd() % late_ms : 0);
+        memcpy(p->bytes, d, n);
+    }
+}
+static void relay_out(void *context, uint64_t to, const uint8_t *d, size_t n) {
+    (void)context;
+    if (d[2] == COOP_WIRE_CONTROL) open_control_out++;
+    post(0, to, d, n);
+}
+static void game_out(void *context, uint64_t from, const uint8_t *d, size_t n) { (void)context, post(1, from, d, n); }
+
+static void run(unsigned ms) {
+    for (uint64_t end = now + ms; now < end;) {
+        now += 5;
+        unsigned keep = 0, had = count;
+        for (unsigned i = 0; i < had; i++) {
+            Packet p = net[i];
+            if (p.at > now) {
+                net[keep++] = p;
+                continue;
+            }
+            if (p.up) relay_receive(relay, p.address, p.bytes, p.size, now);
+            else {
+                unsigned g = 0;
+                while (g < games && (game[g]->address != p.address || game[g]->quiet)) g++;
+                if (g < games) g_receive(game[g], p.bytes, p.size, now);
+            }
+        }
+        memmove(net + keep, net + had, (count - had) * sizeof *net);
+        count = keep + count - had;
+        if (now % 50 == 0) {
+            relay_tick(relay, now);
+            for (unsigned g = 0; g < games; g++) g_tick(game[g], now);
+        }
+    }
+}
+
+static const char KEY[] = "a key for the tests";
+static void begin(const RelayConfig *with) {
+    RelayConfig c = with ? *with : relay_defaults();
+    if (!with) c.joins_per_minute = 1000, c.connecting_per_ip = 100, c.rooms_per_ip = 100;
+    if (!c.key) c.key = KEY;
+    c.random = fake_random, c.send = relay_out;
+    now = 1000000, count = games = longest = 0, lost_in_a_hundred = twice_in_a_hundred = late_ms = 0;
+    open_control_out = 0;
+    relay = relay_open(&c, now);
+    CHECK(relay != NULL);
+}
+static void done(void) {
+    CHECK(longest <= RELAY_DATAGRAM);
+    CHECK(open_control_out == 0);
+    for (unsigned g = 0; g < games; g++) {
+        CHECK(game[g]->got_wrong == 0);
+        g_free(game[g]);
+        free(game[g]);
+    }
+    relay_close(relay);
+}
+
+static Game *enter(uint32_t ip, uint16_t port, unsigned room, int create) {
+    Game *g = calloc(1, sizeof *g);
+    g->address = (uint64_t)ip << 16 | port;
+    snprintf(g->id, sizeof g->id, "ROOM%012u", room);
+    g->id[1] = g->id[2] = '0';  // no O in the alphabet
+    g->key = create ? KEY : NULL;
+    g->random = fake_random, g->send = game_out;
+    game[games++] = g;
+    g_start(g, now);
+    return g;
+}
+
+static int is_hex(const uint8_t *bytes, size_t n, const char *hex) {
+    char text[65];
+    for (size_t i = 0; i < n; i++) snprintf(text + 2 * i, 3, "%02x", bytes[i]);
+    return !strcmp(text, hex);
+}
+
+// The values of docs/protocol.md, made by another program: the game's side has to come to the same.
+static void test_values(void) {
+    uint8_t name[RELAY_NAME], secret[32];
+    CHECK(relay_room_name("0123456789ABCDEF", name) && is_hex(name, 16, "767c48c03ad866651f3199adaa34b35c"));
+    CHECK(relay_room_secret("0123456789ABCDEF", secret) &&
+          is_hex(secret, 32, "b6e971ae8317931de82f30536f7412ada69b28376bb2d605903815b085c843fe"));
+    CHECK(relay_key_secret("a key for the tests", secret) &&
+          is_hex(secret, 32, "d3f579055be71a47265ef20932e6c96be49cdaf7fcad4755e933c3ba87f3333b"));
+    CHECK(!relay_key_secret("short", secret));
+}
+
+static void test_room(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    CHECK(a->state == G_MEMBER && a->self == 1 && a->creator == 1 && a->generation == 7);
+    Game *b = enter(2, 100, 1, 0), *c = enter(3, 100, 1, 0), *d = enter(4, 100, 1, 0);
+    run(800);
+    CHECK(b->state == G_MEMBER && c->state == G_MEMBER && d->state == G_MEMBER);
+    CHECK(a->roster == 15 && b->roster == 15 && c->roster == 15 && d->roster == 15);
+    CHECK(relay_stats(relay).links == 4 && relay_stats(relay).connecting == 0);
+    g_say(a, b->self, 1184), g_say(b, 0, 40);
+    run(50);
+    CHECK(b->got == 1 && a->got == 1 && c->got == 1 && d->got == 1);
+    CHECK(longest == RELAY_DATAGRAM);       // a full datagram went through unchanged
+    Game *e = enter(5, 100, 1, 0);          // no seat
+    run(800);
+    CHECK(e->state == G_OVER && e->reason == 0x200);
+    g_leave(c);
+    run(300);
+    CHECK(a->roster == (15u & ~(1u << (c->self - 1))) && b->roster == a->roster);
+    d->quiet = 1;                           // its game crashed
+    run(12000);
+    CHECK(!(a->roster >> (d->self - 1) & 1));
+    CHECK(relay_stats(relay).links == 2);
+    g_leave(a);                             // the creator takes the room with it
+    run(300);
+    CHECK(b->state == G_OVER && (b->reason & 0x100));
+    run(12000);
+    CHECK(relay_stats(relay).rooms == 0 && relay_stats(relay).links == 0);
+    done();
+}
+
+static void test_who_gets_in(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *none = enter(2, 100, 2, 0), *wrong = enter(3, 100, 1, 0);
+    wrong->wrong_secret = 1;                // it knows the name, not the id
+    run(3000);
+    CHECK(none->state == G_OVER && none->reason == RELAY_NO_ROOM);
+    CHECK(wrong->state == G_OVER && wrong->reason == (0x300 | COOP_LINK_REFUSED));
+    Game *thief = enter(4, 100, 3, 1);
+    thief->wrong_secret = 1;                // it doesn't know the relay key
+    Game *same = enter(5, 100, 1, 1);       // a room id that is taken
+    run(3000);
+    CHECK(thief->state == G_OVER && thief->reason == (0x300 | COOP_LINK_REFUSED));
+    CHECK(same->state == G_OVER && same->reason == RELAY_NO_SPACE);
+    CHECK(a->state == G_MEMBER && a->roster == 1 && relay_stats(relay).rooms == 1);
+    done();
+}
+
+// What somebody who sees every datagram, but not the room id, can do with them.
+static void test_path(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1), *b;
+    run(500);
+    b = enter(2, 100, 1, 0);
+    run(800);
+    CHECK(b->state == G_MEMBER);
+    // the END and KICK of a member, said openly from its address with its real token
+    uint8_t body[COOP_HUB_KICK_SIZE] = {COOP_HUB_END}, out[RELAY_DATAGRAM];
+    g_put64(body + 1, b->token), body[9] = COOP_HUB_LEFT;
+    relay_receive(relay, b->address, out, g_frame(b, COOP_WIRE_CONTROL, b->self, 0, b->generation, body, 10, out), now);
+    body[0] = COOP_HUB_KICK, body[9] = b->self, body[10] = 1;
+    g_put64(body + 1, a->token);
+    relay_receive(relay, a->address, out, g_frame(a, COOP_WIRE_CONTROL, a->self, 0, a->generation, body, 11, out), now);
+    CHECK(relay_stats(relay).open_control == 2);
+    // a new link from a member's address that never comes up doesn't touch the one in use
+    Game ghost = {.address = b->address, .random = fake_random, .send = game_out};
+    memcpy(ghost.id, b->id, sizeof ghost.id);
+    ghost.random(&ghost.nonce, 8);
+    g_ask(&ghost);
+    run(5);                                 // the answer is on its way: this one can read it
+    for (unsigned i = 0; i < count; i++) {
+        const uint8_t *p = net[i].bytes + COOP_WIRE_HEADER;
+        if (!net[i].up && net[i].address == b->address && p[0] == RELAY_CHALLENGE) ghost.cookie = g_get64(p + 9);
+    }
+    CHECK(ghost.cookie != 0);
+    g_ask(&ghost);
+    run(300);
+    CHECK(relay_stats(relay).connecting == 1);
+    g_say(a, b->self, 40);
+    run(15000);
+    CHECK(relay_stats(relay).connecting == 0 && relay_stats(relay).links == 2);
+    CHECK(b->state == G_MEMBER && a->state == G_MEMBER && a->roster == 3 && b->got == 1);
+    // everything a member ever sent, again: recorded control messages do nothing
+    g_leave(b);
+    static Packet copy[64];
+    unsigned n = 0;
+    for (unsigned i = 0; i < count && n < 64; i++) if (net[i].up) copy[n++] = net[i];
+    b->quiet = 1;
+    run(6000);
+    Game *again = enter(2, 100, 1, 0);      // the same address, a new game
+    run(1000);
+    CHECK(again->state == G_MEMBER && a->roster == 3 && n >= 1);
+    for (unsigned i = 0; i < n; i++) relay_receive(relay, copy[i].address, copy[i].bytes, copy[i].size, now);
+    run(1000);
+    CHECK(again->state == G_MEMBER && a->roster == 3);
+    done();
+}
+
+static void test_restart(void) {            // a game that crashed comes back at the same address at once
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(800);
+    b->quiet = 1;
+    Game *b2 = enter(2, 100, 1, 0);
+    run(1000);
+    CHECK(b2->state == G_MEMBER && relay_stats(relay).links == 2);
+    CHECK(a->roster == (1u | 1u << (b2->self - 1)));
+    done();
+}
+
+static void test_no_answer_to_made_up_addresses(void) {
+    begin(NULL);
+    enter(1, 100, 1, 1);
+    run(500);
+    uint64_t in = 0, out = 0;
+    unsigned links = relay_stats(relay).connecting;
+    for (unsigned i = 0; i < 5000; i++) {   // ASKs from addresses nobody has, with guessed cookies
+        Game g = {.address = (uint64_t)(rnd() | 1) << 16 | 5, .nonce = i, .cookie = rnd(), .random = fake_random,
+                  .send = game_out};
+        strcpy(g.id, "R00M000000000001");
+        unsigned had = count;
+        g_ask(&g);
+        in += net[had].size;
+        relay_receive(relay, g.address, net[had].bytes, net[had].size, now);
+        for (unsigned k = had + 1; k < count; k++) out += net[k].size;
+        count = had;
+    }
+    CHECK(out && out < in);
+    CHECK(relay_stats(relay).connecting == links);
+    done();
+}
+
+static void test_limits(void) {
+    RelayConfig c = relay_defaults();
+    c.rooms = 3, c.rooms_per_ip = 2, c.connecting_per_ip = 2, c.joins_per_minute = 6, c.room_bytes = 100000;
+    c.alone_ms = 60000;
+    begin(&c);
+    Game *g[3];
+    for (unsigned i = 0; i < 3; i++) g[i] = enter(1, (uint16_t)(100 + i), i, 1), run(400);
+    CHECK(g[0]->state == G_MEMBER && g[1]->state == G_MEMBER);
+    CHECK(g[2]->state == G_OVER && g[2]->reason == RELAY_NO_SPACE);         // two per address
+    Game *x = enter(2, 100, 10, 1), *y;
+    run(400);
+    y = enter(3, 100, 11, 1);
+    run(400);
+    CHECK(x->state == G_MEMBER && y->state == G_OVER && y->reason == RELAY_NO_SPACE);   // three in all
+    unsigned in = 0, busy = 0;
+    Game *many[10];
+    for (unsigned i = 0; i < 10; i++) many[i] = enter(4, (uint16_t)(100 + i), 99, 0);
+    run(300);                               // no such room: cheap, and not counted as a join
+    for (unsigned i = 0; i < 10; i++) CHECK(many[i]->reason == RELAY_NO_ROOM);
+    for (unsigned i = 0; i < 10; i++) many[i] = enter(5, (uint16_t)(100 + i), 0, 0), many[i]->wrong_secret = 1, run(600);
+    for (unsigned i = 0; i < 10; i++) busy += many[i]->reason == RELAY_BUSY, in += many[i]->reason >= 0x300;
+    CHECK(in == 6 && busy == 4);            // six at once from one address, then one per ten seconds
+    run(11000);
+    Game *late = enter(5, 200, 0, 0);
+    run(500);
+    CHECK(late->state == G_MEMBER);
+    // a room's budget: 100 kB a second, and its keep-alive never suffers
+    unsigned had = late->got;
+    for (unsigned t = 0; t < 200; t++) {
+        for (unsigned k = 0; k < 10; k++) g_say(g[0], late->self, 1000);
+        run(50);
+    }
+    unsigned per_second = (late->got - had) / 10;
+    CHECK(per_second > 80 && per_second < 125);
+    CHECK(relay_stats(relay).over_budget > 800 && late->state == G_MEMBER && g[0]->state == G_MEMBER);
+    CHECK(x->state == G_MEMBER);
+    run(60000);                             // rooms whose creator is alone are closed; the other stays
+    CHECK(x->state == G_OVER && g[1]->state == G_OVER && g[0]->state == G_MEMBER);
+    done();
+}
+
+static void test_many(unsigned lost, unsigned twice, unsigned late, uint64_t with) {
+    begin(NULL);
+    seed = with;
+    lost_in_a_hundred = lost, twice_in_a_hundred = twice, late_ms = late;
+    enum { ROOMS = 40 };
+    Game *g[ROOMS][4];
+    for (unsigned r = 0; r < ROOMS; r++) {
+        g[r][0] = enter(10 + r, 1, r, 1);
+        if (r % 8 == 7) run(300);           // no more links at once than a server allows
+    }
+    run(lost ? 8000 : 1000);
+    for (unsigned p = 1; p < 4; p++)
+        for (unsigned r = 0; r < ROOMS; r++) {
+            g[r][p] = enter(10 + r, (uint16_t)(1 + p), r, 0);
+            if (r % 8 == 7) run(lost ? 3000 : 300);
+        }
+    run(lost ? 12000 : 1000);
+    unsigned in = 0, whole = 0;
+    for (unsigned r = 0; r < ROOMS; r++)
+        for (unsigned p = 0; p < 4; p++) in += g[r][p]->state == G_MEMBER, whole += g[r][p]->roster == 15;
+    // with a fifth of everything lost a link may break and its game has to ask again, which the stand-in doesn't
+    CHECK(lost ? in >= ROOMS * 4 * 9 / 10 : in == ROOMS * 4 && whole == ROOMS * 4);
+    for (unsigned r = 0; r < ROOMS; r++)
+        for (unsigned p = 0; p < 4; p++)
+            if (g[r][p]->state == G_MEMBER)
+                for (unsigned k = 0; k < 5; k++) g_say(g[r][p], 0, 200);
+    run(500);
+    uint64_t got = 0;
+    for (unsigned r = 0; r < ROOMS; r++)
+        for (unsigned p = 0; p < 4; p++) got += g[r][p]->got;       // got_wrong, in done(): never from another room
+    CHECK(lost ? got > 1000 : got == ROOMS * 4 * 3 * 5);
+    printf("  %u%% lost: %u of %u games in, %llu datagrams\n", lost, in, ROOMS * 4, (unsigned long long)got);
+    done();
+}
+
+static void test_noise(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(800);
+    for (unsigned i = 0; i < 60000; i++) {
+        uint8_t d[RELAY_DATAGRAM + 8];
+        size_t n = rnd() % (i % 10 ? 80 : sizeof d);
+        fake_random(d, n);
+        CoopWireHeader h = {.version = COOP_WIRE_VERSION, .kind = (uint8_t)(1 + rnd() % 4), .src = rnd() % 5, .parts = 1,
+                            .dst = rnd() % 5, .generation = rnd() % 2 ? 7 : 0};
+        if (n >= COOP_WIRE_HEADER && i % 3) coop_wire_put(&h, d);
+        if (n > COOP_WIRE_HEADER && i % 2) d[COOP_WIRE_HEADER] = (uint8_t)(rnd() % 26);
+        relay_receive(relay, i % 4 ? b->address : (uint64_t)rnd() << 16 | 9, d, n, now);
+        if (i % 200 == 0) count = 0, relay_tick(relay, now);
+    }
+    b->got_wrong = a->got_wrong = 0;        // the noise with a member's address is forwarded, as on dtls
+    count = 0;
+    run(5000);
+    CHECK(a->state == G_MEMBER && b->state == G_MEMBER && a->roster == 3);
+    a->got_wrong = b->got_wrong = 0;
+    done();
+}
+
+static double seconds(void) {
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    return (double)t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void measure(void) {
+    RelayConfig c = relay_defaults();
+    c.room_bytes = 4000000000u;
+    begin(&c);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(800);
+    uint8_t d[RELAY_DATAGRAM] = {0};
+    size_t n = g_frame(a, COOP_WIRE_LINK, a->self, b->self, 7, d, 1000, d);
+    uint64_t had = relay_stats(relay).forwarded;
+    double t = seconds();
+    for (unsigned i = 0; i < 1000000; i++) count = 0, relay_receive(relay, a->address, d, n, now);
+    CHECK(relay_stats(relay).forwarded - had == 1000000);
+    printf("  forwarding: %.2f us a datagram\n", seconds() - t);
+    count = 0;
+    done();
+    begin(NULL);
+    enter(1, 100, 1, 1);
+    run(500);
+    t = seconds();
+    for (unsigned i = 0; i < 40; i++) enter(2 + i, 1, 1, 0)->wrong_secret = 1, run(100);
+    printf("  a join: about %.1f ms, both ends\n", (seconds() - t) * 1000 / 40);
+    done();
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "measure")) {
+        measure();
+        return failures != 0;
+    }
+    test_values();
+    test_room();
+    test_who_gets_in();
+    test_path();
+    test_restart();
+    test_no_answer_to_made_up_addresses();
+    test_limits();
+    test_many(0, 0, 0, 3);
+    test_many(5, 5, 80, 4);
+    test_many(20, 10, 80, 5);
+    test_noise();
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures != 0;
+}

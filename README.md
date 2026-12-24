@@ -1,0 +1,31 @@
+# Co-op relay
+
+A small server for co-op rooms of [xcx-recomp](https://github.com/jmars125/xcx-recomp) whose players can't reach each
+other directly, because nobody can open a port. It runs the hub of many rooms in one process and forwards what the games
+send each other, which it can't read. It is piece 13 of the co-op plan, xcx-recomp#396.
+
+**Status:** the server and its tests. The game can't use it yet: the game's side, the `relay` backend, comes next.
+
+- [docs/protocol.md](docs/protocol.md): how a game talks to it.
+- `src/relay.c`: all of the server but the socket. `src/main.c`: the socket and the settings.
+- `upstream/`: the hub, the datagram, the link and Mbed TLS, unmodified from xcx-recomp. `python tools/upstream.py`
+  checks that they are.
+- `python tools/build.py --test` builds the server and runs the tests. It needs clang and Python, and no game files.
+
+## Settings
+
+`coop-relay SETTINGS-FILE` reads lines of `name = value`; `#` begins a comment line.
+
+| Name | Default | |
+|---|---|---|
+| `key` | none | What a player needs to open rooms here, 8 to 64 characters. Without one no rooms are opened. Joiners don't need it |
+| `port` | 26900 | The UDP port |
+| `listen` | every network | The IPv4 address to listen on |
+| `rooms` | 64 | Rooms at once |
+| `rooms_per_address` | 4 | Rooms opened from one network address |
+| `joins_per_minute` | 20 | Joins from one network address |
+| `room_kilobytes_per_second` | 4000 | What one room may forward. A placeholder until it is measured with the game |
+| `close_empty_after_minutes` | 120 | When a room whose creator is alone is closed |
+| `log_seconds` | 60 | How often a line of counts is printed; 0 for never |
+
+The log holds counts only: no addresses, no room ids, no key.
