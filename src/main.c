@@ -76,6 +76,8 @@ static int set(Settings *s, const char *name, const char *value) {
     if (!strcmp(name, "log_seconds")) return number(value, 0, 86400, &s->log_seconds);
     if (!strcmp(name, "room_kilobytes_per_second"))
         return number(value, 10, 1000000, &kb) && (s->relay.room_bytes = kb * 1000, 1);
+    if (!strcmp(name, "all_kilobytes_per_second"))
+        return number(value, 10, 4000000, &kb) && (s->relay.all_bytes = kb * 1000, 1);
     if (!strcmp(name, "close_empty_after_minutes"))
         return number(value, 1, 10000, &minutes) && (s->relay.alone_ms = minutes * 60000, 1);
     if (!strcmp(name, "key")) {

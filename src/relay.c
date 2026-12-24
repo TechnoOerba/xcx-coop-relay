@@ -11,6 +11,7 @@ enum {
     SELF = 1, GAME = 2,         // the two ends of a link to the relay
     COOKIE_MS = 30000,
     CONNECT_MS = 10000,         // a link that is not up by then is given up
+    SEAT_MS = 10000,            // a link whose game has no seat by then is closed
     GRACE_MS = 1000,            // the hub notices a silent member first, and says so
     JOINERS = 4096,             // network addresses whose joins are counted, in groups of WAYS
     WAYS = 4,
@@ -43,6 +44,7 @@ typedef struct Conn {
     Relay *relay;
     Side now, coming;
     uint64_t heard;             // when the link in use last carried a message
+    uint64_t seated;            // when its game last had a seat, or the link came up
 } Conn;
 
 typedef struct {
@@ -56,6 +58,8 @@ struct Relay {
     Room *room;
     Conn *bucket[BUCKETS];
     Joiner joiner[JOINERS];
+    int64_t budget;             // as a room's, for all of them
+    uint64_t filled;
     uint32_t sequence;
     uint64_t now;
     RelayStats stats;
@@ -151,7 +155,7 @@ static void hub_out(void *context, uint64_t to, const uint8_t *datagram, size_t 
     }
     r->config.send(r->config.context, to, datagram, size);
     r->stats.forwarded++, r->stats.forwarded_bytes += size;
-    room->budget -= (int64_t)size;
+    room->budget -= (int64_t)size, r->budget -= (int64_t)size;
 }
 
 // ---- connections
@@ -188,40 +192,16 @@ static void retire(Conn *c) {
     memset(&c->now, 0, sizeof c->now);
 }
 
+// A game with a seat keeps its link unless the new one is for the same room, which only somebody who holds that room's
+// id can bring up. Otherwise the relay key, or another room's id, would be enough to put a member out from its path.
+static int may_replace(const Conn *c, unsigned service, const Room *room) {
+    return !c->now.link || !c->now.room || c->now.room->ended || (service == RELAY_JOIN && c->now.room == room);
+}
+
 static void give_up(Conn *c) {
     if (c->coming.link) c->relay->stats.connecting--;
     coop_link_close(c->coming.link);
     memset(&c->coming, 0, sizeof c->coming);
-}
-
-// The link that was coming is up: it is the one in use from here on.
-static void promote(Conn *c) {
-    retire(c);
-    c->now = c->coming;
-    memset(&c->coming, 0, sizeof c->coming);
-    c->heard = c->relay->now;
-    c->relay->stats.connecting--, c->relay->stats.links++, c->relay->stats.joined++;
-}
-
-static void settle(Conn *c) {
-    if (!c->coming.link) return;
-    int state = coop_link_state(c->coming.link);
-    if (state == COOP_LINK_UP) promote(c);
-    else if (state >= COOP_LINK_REFUSED || c->relay->now >= c->coming.opened + CONNECT_MS) give_up(c);
-}
-
-// ---- asking for a link
-
-static uint64_t cookie(const Relay *r, uint64_t from, const uint8_t *ask, uint64_t period) {
-    uint8_t text[32 + 8 + 8 + 1 + 8 + RELAY_NAME], out[32];
-    memcpy(text, r->cookie_key, 32);
-    put64(text + 32, from);
-    put64(text + 40, period);
-    memcpy(text + 48, ask + RELAY_ASK_SERVICE, 9);      // the service and the nonce
-    memcpy(text + 57, ask + RELAY_ASK_NAME, RELAY_NAME);
-    if (mbedtls_sha256(text, sizeof text, out, 0)) return 0;
-    uint64_t v = get64(out);
-    return v ? v : 1;
 }
 
 // Whether this network address may begin another link now: joins_per_minute, that many at once.
@@ -242,6 +222,42 @@ static int may_join(Relay *r, uint32_t ip4) {
     if (full > r->now + each * r->config.joins_per_minute) return 0;
     j->full = full;
     return 1;
+}
+
+// The link that was coming is up: it is the one in use from here on.
+static void promote(Conn *c) {
+    retire(c);
+    c->now = c->coming;
+    memset(&c->coming, 0, sizeof c->coming);
+    c->heard = c->seated = c->relay->now;
+    c->relay->stats.connecting--, c->relay->stats.links++, c->relay->stats.joined++;
+}
+
+static void settle(Conn *c) {
+    if (!c->coming.link) return;
+    int state = coop_link_state(c->coming.link);
+    // asked again here: the link in use may have opened its room since
+    if (state == COOP_LINK_UP && may_replace(c, c->coming.service, c->coming.room)) promote(c);
+    else if (state == COOP_LINK_UP) give_up(c);
+    else if (state >= COOP_LINK_REFUSED || c->relay->now >= c->coming.opened + CONNECT_MS) {
+        // A wrong secret: somebody guesses, at the relay key more likely than at a room id. Each guess costs four joins.
+        for (int i = 0; state == COOP_LINK_REFUSED && i < 3; i++) may_join(c->relay, ip_of(c->address));
+        give_up(c);
+    }
+}
+
+// ---- asking for a link
+
+static uint64_t cookie(const Relay *r, uint64_t from, const uint8_t *ask, uint64_t period) {
+    uint8_t text[32 + 8 + 8 + 1 + 8 + RELAY_NAME], out[32];
+    memcpy(text, r->cookie_key, 32);
+    put64(text + 32, from);
+    put64(text + 40, period);
+    memcpy(text + 48, ask + RELAY_ASK_SERVICE, 9);      // the service and the nonce
+    memcpy(text + 57, ask + RELAY_ASK_NAME, RELAY_NAME);
+    if (mbedtls_sha256(text, sizeof text, out, 0)) return 0;
+    uint64_t v = get64(out);
+    return v ? v : 1;
 }
 
 static unsigned connecting_from(const Relay *r, uint32_t ip4) {
@@ -285,7 +301,8 @@ static void ask(Relay *r, uint64_t from, const uint8_t *body, size_t size) {
     int reason = service != RELAY_JOIN && service != RELAY_CREATE ? RELAY_NOT_OFFERED
                  : service == RELAY_JOIN ? (!room || room->ended ? RELAY_NO_ROOM : 0)
                  : !r->config.key ? RELAY_NO_ROOM : 0;
-    if (!reason && ((c && c->coming.link) || r->stats.connecting >= r->config.connecting ||
+    if (!reason && ((c && (c->coming.link || !may_replace(c, service, room))) || r->stats.connecting >= r->config.connecting ||
+                    r->stats.links >= r->config.rooms * (COOP_MAX_PEERS + 4u) ||
                     connecting_from(r, ip_of(from)) >= r->config.connecting_per_ip || !may_join(r, ip_of(from))))
         reason = RELAY_BUSY;
     if (reason) {
@@ -363,15 +380,19 @@ static void room_free(Relay *r, Room *room) {
     r->stats.rooms--;
 }
 
+static void refill(int64_t *budget, uint64_t *filled, uint32_t per_second, uint64_t now) {
+    uint64_t passed = now - *filled < 1000 ? now - *filled : 1000;
+    *budget += (int64_t)(passed * per_second / 1000);
+    if (*budget > (int64_t)per_second) *budget = per_second;
+    *filled = now;
+}
+
 static void room_tick(Relay *r, Room *room) {
     if (room->ended) {
         if (r->now >= room->ended + r->config.loss_ms) room_free(r, room);
         return;
     }
-    uint64_t passed = r->now - room->filled;
-    room->budget += (int64_t)((passed > 1000 ? 1000 : passed) * r->config.room_bytes / 1000);
-    if (room->budget > (int64_t)r->config.room_bytes) room->budget = r->config.room_bytes;
-    room->filled = r->now;
+    refill(&room->budget, &room->filled, r->config.room_bytes, r->now);
     coop_hub_tick(&room->hub, r->now);
     unsigned roster = coop_hub_roster(&room->hub);
     if (roster & (roster - 1)) room->alone = 0;
@@ -457,7 +478,7 @@ void relay_receive(Relay *r, uint64_t from, const uint8_t *datagram, size_t size
         r->stats.strangers++;
         return;
     }
-    if (c->now.room->budget <= 0) {
+    if (c->now.room->budget <= 0 || r->budget <= 0) {
         r->stats.over_budget++;
         return;
     }
@@ -466,8 +487,17 @@ void relay_receive(Relay *r, uint64_t from, const uint8_t *datagram, size_t size
 
 // ----
 
+static int has_seat(const Conn *c) {
+    for (unsigned i = 0; c->now.room && i < COOP_MAX_PEERS; i++) {
+        const CoopHubSeat *s = &c->now.room->hub.seat[i];
+        if (s->state == COOP_HUB_SEAT_SEATED && s->address == c->address) return 1;
+    }
+    return 0;
+}
+
 void relay_tick(Relay *r, uint64_t now_ms) {
     if (now_ms > r->now) r->now = now_ms;
+    refill(&r->budget, &r->filled, r->config.all_bytes, r->now);
     for (unsigned i = 0; i < r->config.rooms; i++)
         if (r->room[i].used) room_tick(r, &r->room[i]);
     for (unsigned b = 0; b < BUCKETS; b++)
@@ -477,7 +507,9 @@ void relay_tick(Relay *r, uint64_t now_ms) {
             settle(c);
             if (c->now.link) {
                 coop_link_tick(c->now.link, r->now);
-                if (coop_link_state(c->now.link) != COOP_LINK_UP || r->now >= c->heard + r->config.loss_ms + GRACE_MS)
+                if (has_seat(c)) c->seated = r->now;
+                if (coop_link_state(c->now.link) != COOP_LINK_UP || r->now >= c->seated + SEAT_MS ||
+                    r->now >= c->heard + r->config.loss_ms + GRACE_MS)
                     retire(c);
             }
             if (c->now.link || c->coming.link) {
@@ -491,19 +523,19 @@ void relay_tick(Relay *r, uint64_t now_ms) {
 
 RelayConfig relay_defaults(void) {
     return (RelayConfig){.rooms = 64, .rooms_per_ip = 4, .connecting = 32, .connecting_per_ip = 4,
-                         .joins_per_minute = 20, .room_bytes = 4000000, .loss_ms = 10000, .hold_ms = 5000,
+                         .joins_per_minute = 20, .room_bytes = 4000000, .all_bytes = 12000000, .loss_ms = 10000, .hold_ms = 5000,
                          .alone_ms = 2 * 60 * 60 * 1000};
 }
 
 Relay *relay_open(const RelayConfig *config, uint64_t now_ms) {
     if (!config->rooms || !config->rooms_per_ip || !config->connecting || !config->connecting_per_ip ||
-        !config->joins_per_minute || config->joins_per_minute > 60000 || !config->room_bytes || !config->loss_ms ||
+        !config->joins_per_minute || config->joins_per_minute > 60000 || !config->room_bytes || !config->all_bytes || !config->loss_ms ||
         !config->alone_ms || !config->random || !config->send)
         return NULL;
     Relay *r = calloc(1, sizeof *r);
     if (!r) return NULL;
     r->config = *config;
-    r->now = now_ms;
+    r->now = r->filled = now_ms, r->budget = config->all_bytes;
     r->room = calloc(config->rooms, sizeof *r->room);
     if (!r->room || !config->random(r->cookie_key, sizeof r->cookie_key) ||
         (config->key && !relay_key_secret(config->key, r->open_secret))) {

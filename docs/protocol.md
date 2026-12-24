@@ -57,8 +57,11 @@ Services: 1 joins the room of that name. 2 opens a new room; the name is zeros. 
 
 From `WELCOME` on, the game sends the pair links' datagrams openly beside the link.
 
-A new game at an address that already has a link (a restart, or a router that gives the port to somebody else) replaces
-the old one only when the new link is up. Somebody who can only read a member's path therefore can't put it out.
+A game that has a seat keeps its link until a new one **for the same room** is up at its address (a restart). While it has
+its seat, asking for anything else from that address is answered `NO` (busy). So somebody on a member's path can't put
+it out unless they also hold that room's id. A game that opens another room uses a new port.
+
+A link whose game has no seat for 10 seconds is closed.
 
 ## Opening a room
 

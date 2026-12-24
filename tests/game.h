@@ -14,7 +14,7 @@ typedef struct {
     uint64_t address, nonce, cookie, token, said, alive;
     char id[RELAY_ROOM_ID + 1];
     const char *key;            // set: opens the room
-    uint8_t self, creator, roster, wrong_secret, quiet;
+    uint8_t self, creator, roster, wrong_secret, quiet, hold;    // hold: says nothing once its link is up
     uint16_t generation;
     uint32_t sequence;
     CoopLink *link;
@@ -161,7 +161,7 @@ static inline void g_tick(Game *g, uint64_t now) {
     }
     if (g->state == G_MEMBER) {
         if (now - g->alive >= 1000) g->alive = now, g_control(g, COOP_HUB_ALIVE, NULL, 0);
-    } else if (now - g->said >= 500) {
+    } else if (now - g->said >= 500 && !(g->hold && g->state > G_LINKING)) {
         g->said = now;
         if (g->state == G_ASKING) g_ask(g);
         else if (g->state == G_OPENING) g_open_room(g);

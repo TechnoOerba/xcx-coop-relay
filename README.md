@@ -25,6 +25,7 @@ send each other, which it can't read. It is piece 13 of the co-op plan, xcx-reco
 | `rooms_per_address` | 4 | Rooms opened from one network address |
 | `joins_per_minute` | 20 | Joins from one network address |
 | `room_kilobytes_per_second` | 4000 | What one room may forward. A placeholder until it is measured with the game |
+| `all_kilobytes_per_second` | 12000 | What all rooms together may forward: a cap on the server's traffic |
 | `close_empty_after_minutes` | 120 | When a room whose creator is alone is closed |
 | `log_seconds` | 60 | How often a line of counts is printed; 0 for never |
 

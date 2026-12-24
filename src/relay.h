@@ -42,6 +42,7 @@ typedef struct {
     unsigned connecting_per_ip;
     unsigned joins_per_minute;  // links begun from one network address, with as many at once
     uint32_t room_bytes;        // forwarded per second in one room, with a second's worth at once
+    uint32_t all_bytes;         // the same, all rooms together
     uint32_t loss_ms;           // a game silent this long has left
     uint32_t hold_ms;           // a seat stays taken this long after its member left
     uint32_t alone_ms;          // a room whose creator is alone this long is closed

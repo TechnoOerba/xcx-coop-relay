@@ -226,6 +226,61 @@ static void test_path(void) {
     done();
 }
 
+// Somebody on a member's path who holds the relay key, another room's id, or both: whole links from its address.
+static void test_replacing(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1), *other = enter(9, 100, 2, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(800);
+    CHECK(b->state == G_MEMBER && other->state == G_MEMBER);
+    Game *victims[2] = {a, b};
+    for (int i = 0; i < 2; i++)
+        for (int create = 0; create < 2; create++) {
+            Game *v = victims[i], *evil;
+            v->quiet = 1;                   // the answers go to the other one
+            evil = enter((uint32_t)(v->address >> 16), 100, create ? 5u : 2u, create);
+            run(2000);
+            CHECK(evil->state == G_OVER && evil->reason == RELAY_BUSY);
+            evil->quiet = 1, v->quiet = 0;
+            run(1500);
+            CHECK(a->state == G_MEMBER && b->state == G_MEMBER && a->roster == 3 && b->roster == 3);
+        }
+    // a link that began before its address had a room, and comes up after
+    Game *c = enter(7, 100, 6, 1);
+    c->hold = 1;
+    while (c->state != G_OPENING) run(5);
+    Game *late = enter(7, 100, 2, 0);
+    c->quiet = 1;
+    for (int i = 0; i < 400 && !late->link; i++) run(5);
+    CHECK(late->link != NULL);
+    late->quiet = 1, c->quiet = c->hold = 0;
+    while (c->state == G_OPENING) run(5);
+    CHECK(relay_stats(relay).rooms == 3 && relay_stats(relay).connecting == 1);
+    c->quiet = 1, late->quiet = 0;
+    run(1500);
+    late->quiet = 1, c->quiet = 0;
+    run(1500);
+    CHECK(c->state == G_MEMBER && relay_stats(relay).rooms == 3);
+    done();
+}
+
+static void test_seatless(void) {           // links that ask for nothing don't stay
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *idle = enter(2, 100, 1, 0);
+    idle->hold = 1;
+    while (idle->state != G_HELLO) run(5);
+    for (int i = 0; i < 24; i++) {
+        idle->state = G_MEMBER, idle->alive = now;      // it says things, but no HELLO
+        g_control(idle, COOP_HUB_KICK, NULL, 0);
+        run(500);
+    }
+    CHECK(relay_stats(relay).links == 1 && a->state == G_MEMBER);
+    done();
+}
+
 static void test_restart(void) {            // a game that crashed comes back at the same address at once
     begin(NULL);
     Game *a = enter(1, 100, 1, 1);
@@ -283,8 +338,8 @@ static void test_limits(void) {
     for (unsigned i = 0; i < 10; i++) CHECK(many[i]->reason == RELAY_NO_ROOM);
     for (unsigned i = 0; i < 10; i++) many[i] = enter(5, (uint16_t)(100 + i), 0, 0), many[i]->wrong_secret = 1, run(600);
     for (unsigned i = 0; i < 10; i++) busy += many[i]->reason == RELAY_BUSY, in += many[i]->reason >= 0x300;
-    CHECK(in == 6 && busy == 4);            // six at once from one address, then one per ten seconds
-    run(11000);
+    CHECK(in == 2 && busy == 8);            // six at once from one address, and a wrong secret counts four
+    run(31000);
     Game *late = enter(5, 200, 0, 0);
     run(500);
     CHECK(late->state == G_MEMBER);
@@ -363,6 +418,25 @@ static void test_noise(void) {
     done();
 }
 
+static void test_all_rooms_budget(void) {   // two rooms that each stay in their own share, over the server's
+    RelayConfig c = relay_defaults();
+    c.room_bytes = 100000, c.all_bytes = 120000;
+    begin(&c);
+    Game *g[2][2];
+    for (unsigned r = 0; r < 2; r++) g[r][0] = enter(1 + r, 1, r, 1);
+    run(500);
+    for (unsigned r = 0; r < 2; r++) g[r][1] = enter(1 + r, 2, r, 0);
+    run(800);
+    for (unsigned t = 0; t < 200; t++) {
+        for (unsigned k = 0; k < 4; k++) g_say(g[0][0], 2, 1000), g_say(g[1][0], 2, 1000);
+        run(50);
+    }
+    unsigned per_second = (g[0][1]->got + g[1][1]->got) / 10;
+    CHECK(per_second > 100 && per_second < 140);
+    CHECK(g[0][1]->got > 300 && g[1][1]->got > 300);        // neither room is starved
+    done();
+}
+
 static double seconds(void) {
     struct timespec t;
     timespec_get(&t, TIME_UTC);
@@ -371,7 +445,7 @@ static double seconds(void) {
 
 static void measure(void) {
     RelayConfig c = relay_defaults();
-    c.room_bytes = 4000000000u;
+    c.room_bytes = c.all_bytes = 4000000000u;
     begin(&c);
     Game *a = enter(1, 100, 1, 1);
     run(500);
@@ -404,12 +478,15 @@ int main(int argc, char **argv) {
     test_room();
     test_who_gets_in();
     test_path();
+    test_replacing();
+    test_seatless();
     test_restart();
     test_no_answer_to_made_up_addresses();
     test_limits();
     test_many(0, 0, 0, 3);
     test_many(5, 5, 80, 4);
     test_many(20, 10, 80, 5);
+    test_all_rooms_budget();
     test_noise();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
