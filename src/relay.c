@@ -14,7 +14,8 @@ enum {
     SILENT_MS = 3000,           // and one whose game has not begun it, by then
     SEAT_MS = 10000,            // a link whose game has no seat by then is closed
     GRACE_MS = 1000,            // the hub notices a silent member first, and says so
-    REOPEN_MS = 30000,          // a room whose creator went waits this long for a member to open it again
+    REOPEN_MS = 60000,          // a room whose creator went waits this long for a member to open it again. The games give
+                                // up after 30 s of their own, and may begin to count later
     JOINERS = 4096,             // network addresses whose joins are counted, in groups of WAYS
     WAYS = 4,
     BUCKETS = 4096,             // of the connections, by address
@@ -424,18 +425,21 @@ static int room_begin(Room *room, uint64_t creator, uint64_t nonce, unsigned cap
     return 1;
 }
 
+static int may_have_one_more(const Relay *r, uint32_t ip4) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < r->config.rooms; i++) n += r->room[i].used && !r->room[i].hub.ended && r->room[i].ip4 == ip4;
+    return n < r->config.rooms_per_ip;
+}
+
 int relay_room_open(Relay *r, const uint8_t name[RELAY_NAME], const uint8_t secret[RELAY_SECRET], uint64_t creator,
                     uint64_t nonce, unsigned capacity, uint16_t generation, uint64_t now_ms) {
     if (now_ms > r->now) r->now = now_ms;
     if (capacity < 2 || capacity > COOP_MAX_PEERS) return RELAY_NOT_OFFERED;
     if (room_named(r, name)) return RELAY_NO_SPACE;
-    unsigned from_ip = 0;
     Room *room = NULL;
-    for (unsigned i = 0; i < r->config.rooms; i++) {
-        if (!r->room[i].used) room = room ? room : &r->room[i];
-        else if (!r->room[i].ended) from_ip += r->room[i].ip4 == ip_of(creator);
-    }
-    if (!room || from_ip >= r->config.rooms_per_ip) return RELAY_NO_SPACE;
+    for (unsigned i = 0; i < r->config.rooms && !room; i++)
+        if (!r->room[i].used) room = &r->room[i];
+    if (!room || !may_have_one_more(r, ip_of(creator))) return RELAY_NO_SPACE;
     memset(room, 0, sizeof *room);
     room->relay = r;
     memcpy(room->name, name, RELAY_NAME);
@@ -452,7 +456,7 @@ static void room_free(Relay *r, Room *room) {
         for (Conn *c = r->bucket[b]; c; c = c->next) {
             if (c->coming.room == room) give_up(c);
             if (c->now.room != room) continue;
-            if (!c->had_seat) say_no(r, c->address, c->now.nonce, RELAY_NO_ROOM, c->now.link);  // it waited in vain
+            say_no(r, c->address, c->now.nonce, RELAY_NO_ROOM, c->now.link);    // whoever still waits waited in vain
             retire(c);
         }
     mbedtls_platform_zeroize(room, sizeof *room);
@@ -521,11 +525,16 @@ static void reopen_room(Conn *c, const uint8_t *body, size_t size) {
         return;
     }
     for (unsigned i = 0; i < room->members; i++) was |= room->member[i] == token;
+    if (was && !may_have_one_more(r, ip_of(c->address))) {
+        say_no(r, c->address, nonce, RELAY_NO_SPACE, c->now.link);
+        return;
+    }
     if (!was || capacity < 2 || capacity > COOP_MAX_PEERS || generation == room->hub.config.generation ||
         !room_begin(room, c->address, nonce, capacity, (uint16_t)generation)) {
         say_no(r, c->address, nonce, RELAY_NOT_OFFERED, c->now.link);
         return;
     }
+    room->ip4 = ip_of(c->address);      // it is this one's room now
     // The links of the generation before are good for a seat in this one.
     for (unsigned b = 0; b < BUCKETS; b++)
         for (Conn *k = r->bucket[b]; k; k = k->next)
@@ -677,7 +686,7 @@ void relay_tick(Relay *r, uint64_t now_ms) {
             settle(c);
             if (c->now.link) {
                 coop_link_tick(c->now.link, r->now);
-                if (seat_of(c)) c->seated = r->now;
+                if (seat_of(c) || (c->now.room && waits(c->now.room))) c->seated = r->now;
                 if (coop_link_state(c->now.link) != COOP_LINK_UP || r->now >= c->seated + SEAT_MS ||
                     r->now >= c->heard + r->config.loss_ms + GRACE_MS)
                     retire(c);

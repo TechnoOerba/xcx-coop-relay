@@ -155,7 +155,7 @@ static void test_room(void) {
     CHECK(b->state == G_OVER && (b->reason & 0x100));
     run(12000);
     CHECK(relay_stats(relay).rooms == 1 && relay_stats(relay).links == 0);      // b may open it again
-    run(20000);
+    run(50000);
     CHECK(relay_stats(relay).rooms == 0 && relay_stats(relay).links == 0);
     done();
 }
@@ -301,6 +301,8 @@ static void test_open_again(int crash) {
     CHECK(same->state == G_OVER && same->reason == RELAY_NOT_OFFERED);  // the generation before
     CHECK(holder->state == G_OVER && holder->reason == RELAY_NO_SPACE); // the relay key doesn't help here
     CHECK(c2->state == G_HELLO && relay_stats(relay).rooms == 1);
+    run(27000);                                 // its game may take its time, and the others keep their links meanwhile
+    CHECK(c2->state == G_HELLO);
     Game *b2 = reopen(2, b->token, 8);
     run(1200);
     CHECK(b2->state == G_MEMBER && b2->self == 1 && b2->generation == 8);
@@ -321,12 +323,36 @@ static void test_open_again(int crash) {
     CHECK(friend->state == G_MEMBER && friend->generation == 9 && c2->roster == 3);
     // and nobody opens it: whoever waits is told
     g_leave(c2);
-    run(25000);
+    run(55000);
     Game *vain = enter(10, 100, 1, 0);
     run(1000);
     CHECK(vain->state == G_HELLO);
     run(5000);
     CHECK(vain->state == G_OVER && vain->reason == RELAY_NO_ROOM && relay_stats(relay).rooms == 0);
+    done();
+}
+
+// Rooms count for whoever opened them last.
+static void test_open_again_counts(void) {
+    RelayConfig c = relay_defaults();
+    c.rooms_per_ip = 1, c.joins_per_minute = 1000;
+    begin(&c);
+    Game *a = enter(1, 100, 1, 1), *own = enter(3, 100, 2, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(500);
+    CHECK(b->state == G_MEMBER && own->state == G_MEMBER);
+    g_leave(a);
+    run(300);
+    Game *full = reopen(3, b->token, 8);        // from an address that has its room
+    run(500);
+    CHECK(full->state == G_OVER && full->reason == RELAY_NO_SPACE);
+    Game *b2 = reopen(2, b->token, 8);
+    run(500);
+    CHECK(b2->state == G_MEMBER);
+    Game *a2 = enter(1, 200, 3, 1), *b3 = enter(2, 300, 4, 1);
+    run(500);
+    CHECK(a2->state == G_MEMBER && b3->state == G_OVER && b3->reason == RELAY_NO_SPACE);
     done();
 }
 
@@ -892,6 +918,7 @@ int main(int argc, char **argv) {
     test_kicked_opens_nothing(1);
     test_open_again(0);
     test_open_again(1);
+    test_open_again_counts();
     test_open_again_on_a_bad_line();
     test_who_gets_in();
     test_path();
