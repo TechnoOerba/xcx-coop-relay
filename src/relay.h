@@ -12,14 +12,14 @@
 
 enum {
     RELAY_DATAGRAM = 1200,      // the longest datagram taken or sent, as in the game's transport
-    RELAY_ROOM_ID = 16,         // characters of the invite's alphabet
-    RELAY_NAME = 16,            // bytes
+    RELAY_NAME = 16,            // bytes of a room's name
+    RELAY_SECRET = 32,          // and of the secret of its links
     RELAY_KEY_MIN = 8,          // characters of a relay key
     RELAY_KEY_MAX = 64,
 };
 
 // The first byte after the header of the relay's own datagrams; DTLS records begin with 20 to 23.
-enum { RELAY_ASK = 1, RELAY_CHALLENGE, RELAY_GO, RELAY_NO, RELAY_OPEN, RELAY_OPENED };
+enum { RELAY_ASK = 1, RELAY_CHALLENGE, RELAY_GO, RELAY_NO, RELAY_OPEN, RELAY_OPENED, RELAY_SEAT, RELAY_REOPEN };
 
 enum { RELAY_JOIN = 1, RELAY_CREATE = 2 };      // what a game asks for; also the generation of its link
 
@@ -27,12 +27,16 @@ enum { RELAY_NO_ROOM = 1, RELAY_BUSY, RELAY_NO_SPACE, RELAY_NOT_OFFERED };
 
 // Where the fields are and the messages' lengths, without the header. Numbers are little-endian.
 enum {
-    RELAY_NONCE = 1,            // 8 bytes, in all but ASK and OPEN
+    RELAY_NONCE = 1,            // 8 bytes, in all the relay's answers
     RELAY_ASK_SERVICE = 1, RELAY_ASK_NONCE = 2, RELAY_ASK_COOKIE = 10, RELAY_ASK_NAME = 18, RELAY_ASK_SIZE = 34,
     RELAY_CHALLENGE_COOKIE = 9, RELAY_CHALLENGE_SIZE = 17,
     RELAY_GO_SIZE = 9, RELAY_OPENED_SIZE = 9,
     RELAY_NO_REASON = 9, RELAY_NO_SIZE = 10,
-    RELAY_OPEN_CAPACITY = 1, RELAY_OPEN_GENERATION = 2, RELAY_OPEN_NONCE = 4, RELAY_OPEN_ID = 12, RELAY_OPEN_SIZE = 28,
+    RELAY_OPEN_CAPACITY = 1, RELAY_OPEN_GENERATION = 2, RELAY_OPEN_NONCE = 4, RELAY_OPEN_NAME = 12,
+    RELAY_OPEN_SECRET = 28, RELAY_OPEN_SIZE = 60,
+    RELAY_SEAT_PEER = 1, RELAY_SEAT_SEATING = 2, RELAY_SEAT_GENERATION = 3, RELAY_SEAT_YES = 5, RELAY_SEAT_SIZE = 6,
+    RELAY_REOPEN_CAPACITY = 1, RELAY_REOPEN_GENERATION = 2, RELAY_REOPEN_NONCE = 4, RELAY_REOPEN_TOKEN = 12,
+    RELAY_REOPEN_SIZE = 20,
 };
 
 typedef struct {
@@ -75,14 +79,12 @@ void relay_tick(Relay *relay, uint64_t now_ms);     // about every 50 ms
 
 // Opens a room for the game at `creator`, which says HELLO with this nonce. 0, or the RELAY_NO_ reason. The one place
 // a room begins: whatever decides who may open one calls this.
-int relay_room_open(Relay *relay, const char id[RELAY_ROOM_ID], uint64_t creator, uint64_t nonce, unsigned capacity,
-                    uint16_t generation, uint64_t now_ms);
+int relay_room_open(Relay *relay, const uint8_t name[RELAY_NAME], const uint8_t secret[RELAY_SECRET], uint64_t creator,
+                    uint64_t nonce, unsigned capacity, uint16_t generation, uint64_t now_ms);
 
 RelayStats relay_stats(const Relay *relay);
 
-// What both ends make from a room id, and from the relay key.
-int relay_room_name(const char id[RELAY_ROOM_ID], uint8_t name[RELAY_NAME]);
-int relay_room_secret(const char id[RELAY_ROOM_ID], uint8_t secret[32]);
-int relay_key_secret(const char *key, uint8_t secret[32]);
+// What both ends make from the relay key.
+int relay_key_secret(const char *key, uint8_t secret[RELAY_SECRET]);
 
 #endif

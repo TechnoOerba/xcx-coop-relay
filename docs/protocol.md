@@ -13,21 +13,23 @@ Two kinds of traffic go between a game and the relay, on one UDP port:
 
 ## A room's id and its name
 
-The invite carries the **room id**: 16 characters of the invite's alphabet, 80 random bits. Whoever holds it may join.
-It never travels openly. Two values are made from it, with SHA-256 over a label (its closing zero byte included) and the
-16 characters:
+The invite carries the **room id**: 16 characters of the invite's alphabet, 80 random bits, and apart from it the pair
+secret, another random value. The room id never travels, not even to the relay. A game makes two values from it:
 
-| Value | Label | Used as |
-|---|---|---|
-| name, the first 16 bytes | `xcx co-op relay room name 1` | what a game openly asks for the room by |
-| link secret, 32 bytes | `xcx co-op relay room link 1` | the secret of the link to the relay |
+1. `slow` = PBKDF2 with HMAC-SHA-256, the 16 characters as the password, the salt `xcx co-op relay room 1` (no closing
+   zero), 100,000 rounds, 32 bytes. It takes 71 ms on a Steam Deck, so don't do it on the thread that draws.
+2. The **name**, what a game openly asks for the room by: the first 16 bytes of SHA-256 of `slow` and a byte 1.
+3. The **link secret**, the secret of the link to the relay: SHA-256 of `slow` and a byte 2.
 
-For the room id `0123456789ABCDEF` these are, in hex (the tests hold the relay to them):
+Somebody who sees a name could try out room ids on their own computer until one fits. The rounds make that as much work
+as guessing about 97 random bits.
 
-- name `767c48c03ad866651f3199adaa34b35c`
-- link secret `b6e971ae8317931de82f30536f7412ada69b28376bb2d605903815b085c843fe`
+For the room id `0123456789ABCDEF` these are, in hex (the tests hold the stand-in game to them):
 
-The invite's other secret, of the pair links, never goes to the relay in any form.
+- name `9cda4c490b46e8f543a8669423599eca`
+- link secret `a51a874106034c82e50a617f025b366b90ba2dd36a5d7d3bab6fa06eb36aaa6b`
+
+The pair secret never goes to the relay in any form.
 
 ## The relay's own datagrams
 
@@ -42,7 +44,8 @@ takes such a datagram, so they can't be mistaken for a pair link's. The first by
 | 4 `NO` | relay | nonce (8), reason (1) | No link; the reasons are below |
 | 20 to 23 | both | | A DTLS record: this is a datagram of the link, starting at this byte |
 
-Services: 1 joins the room of that name. 2 opens a new room; the name is zeros. Anything else is refused.
+Services: 1 joins the room of that name, also one that waits to be opened again. 2 opens a new room; the name is zeros.
+Anything else is refused.
 
 ## Joining
 
@@ -54,16 +57,39 @@ Services: 1 joins the room of that name. 2 opens a new room; the name is zeros. 
 5. When the link is up, the game says the hub's `HELLO` in it, and everything else it has to say to the hub. The
    messages in the link are whole `CONTROL` datagrams, header included. The hub's cookie is not used, since the address
    is proven and the game has shown that it knows the room id.
+6. `WELCOME` gives the game a seat that waits for the creator, as on `dtls`. From here on the game sends the pair links'
+   datagrams openly beside the link, and it begins its pair link with the creator.
+7. The game is in the room when **both** are so: the hub has it on the roster, and its own pair link with the creator is
+   up. On `dtls` the second follows from the first, since the hub speaks through that link. Here it doesn't: a relay that
+   isn't honest could say that anybody is seated.
 
-From `WELCOME` on, the game sends the pair links' datagrams openly beside the link.
+## The creator confirms seats
+
+The relay can't tell whether a joiner has the whole invite; the creator can, by their pair link. The hub tells it of a seat
+that waits (`PEER_JOINED` with seated 0, and the answer to `ALIVE`). When the pair link is up, or shows another secret, the
+creator says so in its link to the relay, with the same header as above:
+
+| First byte | From | Then | Meaning |
+|---|---|---|---|
+| 7 `SEAT` | creator | peer id (1), seating number (1), generation (2), yes 1 or no 0 (1) | Confirms or takes back that seat |
+
+There is no answer: the hub's own messages show what came of it, and the creator repeats it until they do. The seating number
+keeps a late one from meaning the next joiner. A seat that is not confirmed within 10 seconds is taken back. Joiners from one
+network address get their seats one after the other: a `HELLO` that has to wait is not answered, and is said again.
+
+So a room id alone, without the pair secret, gets nobody into the room. Somebody who has one, and several network addresses,
+can still keep others waiting: each address can hold one seat for 10 seconds at a time.
+
+## How long a link lasts
 
 A game that has a seat keeps its link until a new one **for the same room** is up at its address (a restart). While it has
 its seat, asking for anything else from that address is answered `NO` (busy). So somebody on a member's path can't put
 it out unless they also hold that room's id. A game that opens another room uses a new port.
 
-A link whose game has no seat for 10 seconds is closed, and one that whose game hasn't called within 3 seconds of `GO`. A link is good for
-one seat: a game that left, was kicked or was lost asks for a new link. The relay reads 20 control messages a second from one
-game and drops the rest. Kicking doesn't keep anybody out who still has the invite: they can join again.
+A link whose game has no seat for 10 seconds is closed, and so is one whose game hasn't called within 3 seconds of `GO`.
+A link is good for one seat in each generation of its room: a game that left, was kicked or was lost asks for a new link.
+The relay reads 20 control messages a second from one game and drops the rest. Kicking doesn't keep anybody out who still
+has the invite: they can join again.
 
 The relay ignores a DTLS alert that comes openly (epoch 0), since anybody could have sent it; the game should do the same.
 Other forged datagrams can still spoil a link that is coming up. A game whose link breaks, or isn't up within 10 seconds,
@@ -78,18 +104,35 @@ link and with the same header as above:
 
 | First byte | From | Then | Meaning |
 |---|---|---|---|
-| 5 `OPEN` | game | capacity (1), generation (2), the nonce of its `HELLO` (8), room id (16) | Opens the room |
+| 5 `OPEN` | game | capacity (1), generation (2), the nonce of its `HELLO` (8), name (16), link secret (32) | Opens the room |
 | 6 `OPENED` | relay | that nonce (8) | It is open; say `HELLO` in this same link |
 | 4 `NO` | relay | that nonce (8), reason (1) | Not opened |
 
-`OPEN` may be repeated until it is answered; one of the wrong length is not. An id stays taken for 10 seconds after its room
-ended (reason 3). A wrong relay key counts as four joins of that address.
+`OPEN` may be repeated until it is answered; one of the wrong length is not. A name stays taken for 10 seconds after its room
+ended, or 30 when it may be opened again (reason 3). The relay can't check that a name belongs to a room id, so somebody with
+the relay key who saw a name can take it once the room is gone. That blocks the room and nothing else. A wrong relay key counts as four joins of that address.
 
 **The relay key is shared**, so it doesn't prove which end is the server. Somebody who has it and controls the creator's path
-can pose as the relay while the room is opened, and learn the room id. With it they can join the room's hub, disturb the
-room and end it, but not read the game. A server whose key is known to everyone offers its creators no more than that.
+can pose as the relay while the room is opened, and learn the name and the link secret. With those they can disturb the room
+and end it, but not read the game. A server whose key is known to everyone offers its creators no more than that.
 
- This part is still under discussion on xcx-recomp#396.
+## Opening a room again
+
+When the creator leaves or is lost, the room ends for everybody. If others were in it, the relay keeps its name and link
+secret for 30 seconds, and one of them may open the next generation. It needs no relay key. It asks for a link with
+service 1, or uses the one it has, and says in it:
+
+| First byte | From | Then | Meaning |
+|---|---|---|---|
+| 8 `REOPEN` | game | capacity (1), generation (2), the nonce of its `HELLO` (8), the token of its last seat (8) | Opens the room again |
+
+The token shows that it was in the room when that ended: neither the creator that went, nor somebody who left, was kicked or
+was never confirmed. The generation has to be another than the last. The answers are `OPENED` and `NO`, as above; `NO` with
+reason 3 also means that another member was first, or that the relay still waits for the creator (10 seconds after its last
+word). Who should be the one is for the games to agree on.
+
+The others ask for a link and say `HELLO`, and get a seat once the room is open. Until then the relay doesn't answer it.
+Those who still wait when the 30 seconds are over are told `NO` with reason 1.
 
 ## Reasons of `NO`
 
@@ -105,6 +148,8 @@ room and end it, but not read the game. A server whose key is known to everyone 
 Drop or delay, as anywhere; see addresses, sizes and which of a relay's rooms a game asks for by its name. They can't read
 or repeat a control message, or read the game (but see the relay key, above). A forwarded datagram with a made-up source is dropped by the receiver's pair
 link.
-Somebody who has the room id and controls a joiner's path can pose as the relay to it, and gains no more than that.
+Somebody who has the room id and controls a joiner's path can pose as the relay to it. They could then tell two joiners that
+the other one is the creator. So the creator's peer id has to be part of the password of the pair links, which is a change
+to xcx-recomp's `coop_link.c` that this server doesn't need for itself.
 
 [hub.md]: https://github.com/jmars125/xcx-recomp/blob/master/docs/sim-online/hub.md

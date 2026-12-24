@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
         g[i].context = plat_udp_open(PLAT_UDP_LOCALHOST, 0, 4 << 20);
         g[i].random = some_random, g[i].send = out;
         strcpy(g[i].id, "R00M000000000001");
+        g_keys(g[i].id, G_ROUNDS, g[i].name, g[i].secret);
     }
     g[0].key = "a key for the tests";
     g_start(&g[0], now_ms());

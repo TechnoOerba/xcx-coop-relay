@@ -14,6 +14,7 @@ enum {
     SILENT_MS = 3000,           // and one whose game has not begun it, by then
     SEAT_MS = 10000,            // a link whose game has no seat by then is closed
     GRACE_MS = 1000,            // the hub notices a silent member first, and says so
+    REOPEN_MS = 30000,          // a room whose creator went waits this long for a member to open it again
     JOINERS = 4096,             // network addresses whose joins are counted, in groups of WAYS
     WAYS = 4,
     BUCKETS = 4096,             // of the connections, by address
@@ -30,12 +31,14 @@ typedef struct {
 
 typedef struct {
     int used;
-    uint8_t name[RELAY_NAME], secret[32];
+    uint8_t name[RELAY_NAME], secret[RELAY_SECRET];
     CoopHub hub;
     Relay *relay;
     uint32_t ip4;               // of the game that opened it
     uint64_t alone;             // since when its creator is alone; 0: it is not
     uint64_t ended;             // when it ended; it stays a while to say so to games that ask
+    uint64_t member[COOP_MAX_PEERS];    // the tokens of those it had beside its creator. Whoever shows one may open the
+    unsigned members;                   // room again once it has ended
     Bucket most, share;         // its own limit; and its part of what the server forwards, which no other room can use up
 } Room;
 
@@ -56,7 +59,7 @@ typedef struct Conn {
     Side now, coming;
     uint64_t heard;             // when the link in use last carried a message
     uint64_t seated;            // when its game last had a seat, or the link came up
-    int had_seat;               // on this link
+    int had_seat;               // on this link, in this generation of its room
     Bucket share;               // its part of the room's limit
     Bucket says;                // control messages
 } Conn;
@@ -92,6 +95,8 @@ static uint64_t get64(const uint8_t *p) {
     return v;
 }
 
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+
 static void refill(Bucket *b, uint64_t per_second, uint64_t now) {
     if (now - b->filled >= 1000) {
         b->left += (int64_t)per_second;
@@ -110,39 +115,16 @@ static void spend(Bucket *b, int64_t cost, int64_t per_second) {
 
 static uint32_t ip_of(uint64_t address) { return (uint32_t)(address >> 16); }
 
-// ---- what is made from the room id and the relay key
-
-static int digest(const char *label, const void *bytes, size_t size, uint8_t out[32]) {
-    uint8_t text[32 + RELAY_KEY_MAX];
-    size_t n = strlen(label) + 1;
-    if (n > 32 || size > RELAY_KEY_MAX) return 0;
-    memcpy(text, label, n);
-    memcpy(text + n, bytes, size);
-    int bad = mbedtls_sha256(text, n + size, out, 0);
+int relay_key_secret(const char *key, uint8_t secret[RELAY_SECRET]) {
+    static const char label[] = "xcx co-op relay open 1";
+    uint8_t text[sizeof label + RELAY_KEY_MAX];
+    size_t n = strlen(key);
+    if (n < RELAY_KEY_MIN || n > RELAY_KEY_MAX) return 0;
+    memcpy(text, label, sizeof label);
+    memcpy(text + sizeof label, key, n);
+    int bad = mbedtls_sha256(text, sizeof label + n, secret, 0);
     mbedtls_platform_zeroize(text, sizeof text);
     return !bad;
-}
-
-int relay_room_name(const char id[RELAY_ROOM_ID], uint8_t name[RELAY_NAME]) {
-    uint8_t all[32];
-    if (!digest("xcx co-op relay room name 1", id, RELAY_ROOM_ID, all)) return 0;
-    memcpy(name, all, RELAY_NAME);
-    return 1;
-}
-
-int relay_room_secret(const char id[RELAY_ROOM_ID], uint8_t secret[32]) {
-    return digest("xcx co-op relay room link 1", id, RELAY_ROOM_ID, secret);
-}
-
-int relay_key_secret(const char *key, uint8_t secret[32]) {
-    size_t n = strlen(key);
-    return n >= RELAY_KEY_MIN && n <= RELAY_KEY_MAX && digest("xcx co-op relay open 1", key, n, secret);
-}
-
-static int id_valid(const char id[RELAY_ROOM_ID]) {
-    for (int i = 0; i < RELAY_ROOM_ID; i++)
-        if (!id[i] || !strchr("0123456789ABCDEFGHJKMNPQRSTVWXYZ", id[i])) return 0;
-    return 1;
 }
 
 // ---- sending
@@ -207,22 +189,47 @@ static Conn *find(const Relay *r, uint64_t address) {
     return c;
 }
 
+// The seat of this connection's game, also one that waits for the creator; NULL: none.
+static CoopHubSeat *seat_of(const Conn *c) {
+    for (unsigned i = 0; c->now.room && i < COOP_MAX_PEERS; i++) {
+        CoopHubSeat *s = &c->now.room->hub.seat[i];
+        if ((s->state == COOP_HUB_SEAT_SEATED || s->state == COOP_HUB_SEAT_PROVISIONAL) && s->address == c->address) return s;
+    }
+    return NULL;
+}
+
+// Before anything that can end the room: who is in it, beside its creator.
+static void note_members(Room *room) {
+    if (room->hub.ended) return;
+    room->members = 0;
+    for (unsigned i = 0; i < COOP_MAX_PEERS; i++)
+        if (room->hub.seat[i].state == COOP_HUB_SEAT_SEATED && i + 1 != room->hub.creator)
+            room->member[room->members++] = room->hub.seat[i].token;
+}
+
+// A control message for the room's hub. All of them go through here.
+static void to_hub(Room *room, uint64_t from, const uint8_t *message, size_t size) {
+    note_members(room);
+    coop_hub_receive(&room->hub, from, message, size, room->relay->now);
+}
+
+// Whether the room has ended, but may still be opened again.
+static int waits(const Room *room) { return room->hub.ended && room->members; }
+
 // The game of the link in use is gone: its hub is told in its name, so that its seat doesn't wait for the hub's own
 // clock, and nobody who sends with its address can keep the seat.
 static void retire(Conn *c) {
     Room *room = c->now.room;
-    for (unsigned i = 0; room && !room->ended && i < COOP_MAX_PEERS; i++) {
-        const CoopHubSeat *s = &room->hub.seat[i];
-        if (s->state != COOP_HUB_SEAT_SEATED || s->address != c->address) continue;
+    const CoopHubSeat *s = seat_of(c);
+    if (s) {
         uint8_t end[COOP_WIRE_HEADER + COOP_HUB_END_SIZE] = {0};
-        CoopWireHeader h = {.version = COOP_WIRE_VERSION, .kind = COOP_WIRE_CONTROL, .src = (uint8_t)(i + 1),
+        CoopWireHeader h = {.version = COOP_WIRE_VERSION, .kind = COOP_WIRE_CONTROL, .src = (uint8_t)(s - room->hub.seat + 1),
                             .generation = room->hub.config.generation, .parts = 1};
         coop_wire_put(&h, end);
         end[COOP_WIRE_HEADER] = COOP_HUB_END;
         put64(end + COOP_WIRE_HEADER + COOP_HUB_TOKEN, s->token);
         end[COOP_WIRE_HEADER + COOP_HUB_END_SIZE - 1] = COOP_HUB_LEFT;
-        coop_hub_receive(&room->hub, c->address, end, sizeof end, c->relay->now);
-        break;
+        to_hub(room, c->address, end, sizeof end);
     }
     if (c->now.link) c->relay->stats.links--;
     coop_link_close(c->now.link);
@@ -232,7 +239,7 @@ static void retire(Conn *c) {
 // A game with a seat keeps its link unless the new one is for the same room, which only somebody who holds that room's
 // id can bring up. Otherwise the relay key, or another room's id, would be enough to put a member out from its path.
 static int may_replace(const Conn *c, unsigned service, const Room *room) {
-    return !c->now.link || !c->now.room || c->now.room->ended || (service == RELAY_JOIN && c->now.room == room);
+    return !c->now.link || !c->now.room || c->now.room->hub.ended || (service == RELAY_JOIN && c->now.room == room);
 }
 
 static void give_up(Conn *c) {
@@ -358,7 +365,7 @@ static void ask(Relay *r, uint64_t from, const uint8_t *body, size_t size) {
     unsigned service = body[RELAY_ASK_SERVICE];
     Room *room = service == RELAY_JOIN ? room_named(r, body + RELAY_ASK_NAME) : NULL;
     int reason = service != RELAY_JOIN && service != RELAY_CREATE ? RELAY_NOT_OFFERED
-                 : service == RELAY_JOIN ? (!room || room->ended ? RELAY_NO_ROOM : 0)
+                 : service == RELAY_JOIN ? (!room || (room->hub.ended && !waits(room)) ? RELAY_NO_ROOM : 0)
                  : !r->config.key ? RELAY_NO_ROOM : 0;
     if (!reason && ((c && (c->coming.link || !may_replace(c, service, room))) || !may_begin(r, service) ||
                     r->stats.links >= r->config.rooms * (COOP_MAX_PEERS + 4u) ||
@@ -375,7 +382,7 @@ static void ask(Relay *r, uint64_t from, const uint8_t *body, size_t size) {
         c->address = from, c->relay = r;
     }
     CoopLinkConfig link = {.self = SELF, .peer = GAME, .generation = (uint16_t)service,
-                           .secret = room ? room->secret : r->open_secret, .secret_size = 32,
+                           .secret = room ? room->secret : r->open_secret, .secret_size = RELAY_SECRET,
                            .send = link_out, .random = r->config.random, .context = c};
     CoopLink *l = coop_link_open(&link, r->now);
     if (!l) {
@@ -401,12 +408,27 @@ static uint64_t token(void *context) {
     return v;
 }
 
-int relay_room_open(Relay *r, const char id[RELAY_ROOM_ID], uint64_t creator, uint64_t nonce, unsigned capacity,
-                    uint16_t generation, uint64_t now_ms) {
-    uint8_t name[RELAY_NAME];
+// A generation of the room: the hub begins with its creator alone.
+static int room_begin(Room *room, uint64_t creator, uint64_t nonce, unsigned capacity, uint16_t generation) {
+    Relay *r = room->relay;
+    // The link has proven a game's address and that it knows the room id, so its HELLO needs no cookie. Whether it has
+    // the whole invite only the creator can tell, by their pair link: it confirms the seat (seat_said).
+    CoopHubConfig hub = {.capacity = (uint8_t)capacity, .generation = generation, .datagram_max = RELAY_DATAGRAM,
+                         .confirm_seats = 1, .seat_ms = r->config.loss_ms, .host_mask = ~(uint64_t)0xffff,
+                         .loss_ms = r->config.loss_ms, .hold_ms = r->config.hold_ms, .creator_address = creator,
+                         .creator_nonce = nonce, .send = hub_out, .context = room, .token = token,
+                         .token_context = r};
+    if (!coop_hub_open(&room->hub, &hub, r->now)) return 0;
+    room->ended = 0, room->members = 0, room->alone = r->now ? r->now : 1;
+    r->stats.opened++;
+    return 1;
+}
+
+int relay_room_open(Relay *r, const uint8_t name[RELAY_NAME], const uint8_t secret[RELAY_SECRET], uint64_t creator,
+                    uint64_t nonce, unsigned capacity, uint16_t generation, uint64_t now_ms) {
     if (now_ms > r->now) r->now = now_ms;
-    if (!id_valid(id) || capacity < 2 || capacity > COOP_MAX_PEERS) return RELAY_NOT_OFFERED;
-    if (!relay_room_name(id, name) || room_named(r, name)) return RELAY_NO_SPACE;
+    if (capacity < 2 || capacity > COOP_MAX_PEERS) return RELAY_NOT_OFFERED;
+    if (room_named(r, name)) return RELAY_NO_SPACE;
     unsigned from_ip = 0;
     Room *room = NULL;
     for (unsigned i = 0; i < r->config.rooms; i++) {
@@ -414,18 +436,14 @@ int relay_room_open(Relay *r, const char id[RELAY_ROOM_ID], uint64_t creator, ui
         else if (!r->room[i].ended) from_ip += r->room[i].ip4 == ip_of(creator);
     }
     if (!room || from_ip >= r->config.rooms_per_ip) return RELAY_NO_SPACE;
-    // The link has proven a game's address and that it knows the room id, so its seat needs no cookie or confirming.
-    CoopHubConfig hub = {.capacity = (uint8_t)capacity, .generation = generation, .datagram_max = RELAY_DATAGRAM,
-                         .loss_ms = r->config.loss_ms, .hold_ms = r->config.hold_ms, .creator_address = creator,
-                         .creator_nonce = nonce, .send = hub_out, .context = room, .token = token,
-                         .token_context = r};
     memset(room, 0, sizeof *room);
     room->relay = r;
-    memcpy(room->name, name, sizeof name);
-    if (!relay_room_secret(id, room->secret) || !coop_hub_open(&room->hub, &hub, r->now)) return RELAY_NO_SPACE;
-    room->used = 1, room->ip4 = ip_of(creator), room->alone = r->now ? r->now : 1;
+    memcpy(room->name, name, RELAY_NAME);
+    memcpy(room->secret, secret, RELAY_SECRET);
+    if (!room_begin(room, creator, nonce, capacity, generation)) return RELAY_NO_SPACE;
+    room->used = 1, room->ip4 = ip_of(creator);
     room->most = (Bucket){r->config.room_bytes, r->now};
-    r->stats.rooms++, r->stats.opened++;
+    r->stats.rooms++;
     return 0;
 }
 
@@ -433,7 +451,9 @@ static void room_free(Relay *r, Room *room) {
     for (unsigned b = 0; b < BUCKETS; b++)
         for (Conn *c = r->bucket[b]; c; c = c->next) {
             if (c->coming.room == room) give_up(c);
-            if (c->now.room == room) retire(c);
+            if (c->now.room != room) continue;
+            if (!c->had_seat) say_no(r, c->address, c->now.nonce, RELAY_NO_ROOM, c->now.link);  // it waited in vain
+            retire(c);
         }
     mbedtls_platform_zeroize(room, sizeof *room);
     r->stats.rooms--;
@@ -441,9 +461,10 @@ static void room_free(Relay *r, Room *room) {
 
 static void room_tick(Relay *r, Room *room) {
     if (room->ended) {
-        if (r->now >= room->ended + r->config.loss_ms) room_free(r, room);
+        if (r->now >= room->ended + (waits(room) ? REOPEN_MS : r->config.loss_ms)) room_free(r, room);
         return;
     }
+    note_members(room);
     coop_hub_tick(&room->hub, r->now);
     unsigned roster = coop_hub_roster(&room->hub);
     if (roster & (roster - 1)) room->alone = 0;
@@ -454,12 +475,10 @@ static void room_tick(Relay *r, Room *room) {
 
 // ---- what comes in through a link
 
-static int has_seat(const Conn *c) {
-    for (unsigned i = 0; c->now.room && i < COOP_MAX_PEERS; i++) {
-        const CoopHubSeat *s = &c->now.room->hub.seat[i];
-        if (s->state == COOP_HUB_SEAT_SEATED && s->address == c->address) return 1;
-    }
-    return 0;
+static void opened(Conn *c, uint64_t nonce) {
+    uint8_t answer[RELAY_OPENED_SIZE] = {RELAY_OPENED}, out[RELAY_DATAGRAM];
+    put64(answer + RELAY_NONCE, nonce);
+    coop_link_send(c->now.link, out, own(c->relay, answer, sizeof answer, out));
 }
 
 static void open_room(Conn *c, const uint8_t *body, size_t size) {
@@ -470,23 +489,67 @@ static void open_room(Conn *c, const uint8_t *body, size_t size) {
     }
     uint64_t nonce = get64(body + RELAY_OPEN_NONCE);
     if (!c->now.room) {
-        const char *id = (const char *)body + RELAY_OPEN_ID;
-        unsigned generation = body[RELAY_OPEN_GENERATION] | (unsigned)body[RELAY_OPEN_GENERATION + 1] << 8;
-        int no = relay_room_open(r, id, c->address, nonce, body[RELAY_OPEN_CAPACITY], (uint16_t)generation, r->now);
+        int no = relay_room_open(r, body + RELAY_OPEN_NAME, body + RELAY_OPEN_SECRET, c->address, nonce,
+                                 body[RELAY_OPEN_CAPACITY], get16(body + RELAY_OPEN_GENERATION), r->now);
         if (no) {
             say_no(r, c->address, nonce, (unsigned)no, c->now.link);
             return;
         }
-        uint8_t name[RELAY_NAME];
-        relay_room_name(id, name);
-        c->now.room = room_named(r, name);
+        c->now.room = room_named(r, body + RELAY_OPEN_NAME);
     } else if (c->now.room->hub.config.creator_nonce != nonce) {
         say_no(r, c->address, nonce, RELAY_NO_SPACE, c->now.link);      // one link, one room
         return;
     }
-    uint8_t answer[RELAY_OPENED_SIZE] = {RELAY_OPENED}, out[RELAY_DATAGRAM];
-    put64(answer + RELAY_NONCE, nonce);
-    coop_link_send(c->now.link, out, own(r, answer, sizeof answer, out));
+    opened(c, nonce);
+}
+
+// The room's creator has gone, and one of those who were in it opens the next generation. It needs no relay key: the
+// token of its last seat shows that the creator let it in. Its link may be the one it had, or a new one.
+static void reopen_room(Conn *c, const uint8_t *body, size_t size) {
+    Relay *r = c->relay;
+    Room *room = c->now.room;
+    if (size != RELAY_REOPEN_SIZE || !room) {
+        r->stats.malformed++;
+        return;
+    }
+    uint64_t nonce = get64(body + RELAY_REOPEN_NONCE), token = get64(body + RELAY_REOPEN_TOKEN);
+    unsigned capacity = body[RELAY_REOPEN_CAPACITY], generation = get16(body + RELAY_REOPEN_GENERATION), was = 0;
+    if (!room->hub.ended) {
+        // OPENED was lost; or it is open, since another was first or its creator is still there
+        if (room->hub.config.creator_address == c->address && room->hub.config.creator_nonce == nonce) opened(c, nonce);
+        else say_no(r, c->address, nonce, RELAY_NO_SPACE, c->now.link);
+        return;
+    }
+    for (unsigned i = 0; i < room->members; i++) was |= room->member[i] == token;
+    if (!was || capacity < 2 || capacity > COOP_MAX_PEERS || generation == room->hub.config.generation ||
+        !room_begin(room, c->address, nonce, capacity, (uint16_t)generation)) {
+        say_no(r, c->address, nonce, RELAY_NOT_OFFERED, c->now.link);
+        return;
+    }
+    // The links of the generation before are good for a seat in this one.
+    for (unsigned b = 0; b < BUCKETS; b++)
+        for (Conn *k = r->bucket[b]; k; k = k->next)
+            if (k->now.room == room) k->had_seat = 0;
+    c->had_seat = 1;
+    opened(c, nonce);
+}
+
+// What the creator says of a seat that waits: its pair link with that joiner came up, or showed another secret. It
+// names the seating, so that one that comes late doesn't mean the next joiner in that seat.
+static void seat_said(Conn *c, const uint8_t *body, size_t size) {
+    Room *room = c->now.room;
+    const CoopHubSeat *from = seat_of(c);
+    unsigned peer = size == RELAY_SEAT_SIZE ? body[RELAY_SEAT_PEER] : 0;
+    if (!from || from != &room->hub.seat[room->hub.creator - 1] || peer < 1 || peer > COOP_MAX_PEERS ||
+        body[RELAY_SEAT_YES] > 1) {
+        c->relay->stats.malformed++;
+        return;
+    }
+    if (get16(body + RELAY_SEAT_GENERATION) != room->hub.config.generation ||
+        body[RELAY_SEAT_SEATING] != room->hub.seat[peer - 1].seating)
+        return;
+    if (body[RELAY_SEAT_YES]) coop_hub_seat(&room->hub, peer, c->relay->now);
+    else coop_hub_refuse(&room->hub, peer, c->relay->now);
 }
 
 static void inside(Conn *c, const uint8_t *message, size_t size) {
@@ -504,11 +567,13 @@ static void inside(Conn *c, const uint8_t *message, size_t size) {
     else if (h.kind == COOP_WIRE_CONTROL && c->now.room) {
         // One link, one seat: a game that left, or was made to, comes back through a new link, which counts as a join.
         // Otherwise one game could take and leave every seat of its room in turn, and nobody else would get one.
-        if (body[0] == COOP_HUB_HELLO && c->had_seat && !has_seat(c)) return;
-        coop_hub_receive(&c->now.room->hub, c->address, message, size, c->relay->now);
-        c->had_seat |= has_seat(c);
-    }
-    else if (h.kind == COOP_WIRE_LINK && !h.src && !h.dst && body[0] == RELAY_OPEN) open_room(c, body, body_size);
+        // While the room waits to be opened again, whoever says HELLO waits with it: it is said until it is answered.
+        if (body[0] == COOP_HUB_HELLO && ((c->had_seat && !seat_of(c)) || waits(c->now.room))) return;
+        to_hub(c->now.room, c->address, message, size);
+        c->had_seat |= seat_of(c) != NULL;
+    } else if (h.kind == COOP_WIRE_LINK && !h.src && !h.dst && body[0] == RELAY_OPEN) open_room(c, body, body_size);
+    else if (h.kind == COOP_WIRE_LINK && !h.src && !h.dst && body[0] == RELAY_REOPEN) reopen_room(c, body, body_size);
+    else if (h.kind == COOP_WIRE_LINK && !h.src && !h.dst && body[0] == RELAY_SEAT) seat_said(c, body, body_size);
     else c->relay->stats.malformed++;
 }
 
@@ -612,7 +677,7 @@ void relay_tick(Relay *r, uint64_t now_ms) {
             settle(c);
             if (c->now.link) {
                 coop_link_tick(c->now.link, r->now);
-                if (has_seat(c)) c->seated = r->now;
+                if (seat_of(c)) c->seated = r->now;
                 if (coop_link_state(c->now.link) != COOP_LINK_UP || r->now >= c->seated + SEAT_MS ||
                     r->now >= c->heard + r->config.loss_ms + GRACE_MS)
                     retire(c);

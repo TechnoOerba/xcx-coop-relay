@@ -101,6 +101,7 @@ static Game *enter(uint32_t ip, uint16_t port, unsigned room, int create) {
     g->address = (uint64_t)ip << 16 | port;
     snprintf(g->id, sizeof g->id, "ROOM%012u", room);
     g->id[1] = g->id[2] = '0';  // no O in the alphabet
+    g_keys(g->id, 1, g->name, g->secret);       // test_values has the real number of rounds
     g->key = create ? KEY : NULL;
     g->random = fake_random, g->send = game_out;
     game[games++] = g;
@@ -117,9 +118,9 @@ static int is_hex(const uint8_t *bytes, size_t n, const char *hex) {
 // The values of docs/protocol.md, made by another program: the game's side has to come to the same.
 static void test_values(void) {
     uint8_t name[RELAY_NAME], secret[32];
-    CHECK(relay_room_name("0123456789ABCDEF", name) && is_hex(name, 16, "767c48c03ad866651f3199adaa34b35c"));
-    CHECK(relay_room_secret("0123456789ABCDEF", secret) &&
-          is_hex(secret, 32, "b6e971ae8317931de82f30536f7412ada69b28376bb2d605903815b085c843fe"));
+    CHECK(g_keys("0123456789ABCDEF", G_ROUNDS, name, secret));
+    CHECK(is_hex(name, 16, "9cda4c490b46e8f543a8669423599eca"));
+    CHECK(is_hex(secret, 32, "a51a874106034c82e50a617f025b366b90ba2dd36a5d7d3bab6fa06eb36aaa6b"));
     CHECK(relay_key_secret("a key for the tests", secret) &&
           is_hex(secret, 32, "d3f579055be71a47265ef20932e6c96be49cdaf7fcad4755e933c3ba87f3333b"));
     CHECK(!relay_key_secret("short", secret));
@@ -153,8 +154,203 @@ static void test_room(void) {
     run(300);
     CHECK(b->state == G_OVER && (b->reason & 0x100));
     run(12000);
+    CHECK(relay_stats(relay).rooms == 1 && relay_stats(relay).links == 0);      // b may open it again
+    run(20000);
     CHECK(relay_stats(relay).rooms == 0 && relay_stats(relay).links == 0);
     done();
+}
+
+// A joiner's seat waits until the creator says that their pair link is up.
+static void test_seats(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(500);
+    CHECK(b->state == G_MEMBER);
+    // the room id, but another pair secret
+    Game *x = enter(3, 100, 1, 0);
+    x->other_pair = 1;
+    run(500);
+    CHECK(x->state == G_OVER && x->reason == (0x100 | COOP_HUB_REFUSED));
+    CHECK(a->roster == 3 && b->roster == 3);
+    // one that never answers the creator: nobody else can seat it, hears it or reaches it
+    Game *deaf = enter(4, 100, 1, 0);
+    deaf->deaf = 1;
+    a->deaf = 1;
+    run(1200);
+    CHECK(deaf->state == G_WAITING && deaf->self == 3);
+    unsigned seating = a->seating[deaf->self - 1];
+    b->seating[deaf->self - 1] = (uint8_t)seating;
+    g_seat(b, deaf->self, seating, 1), g_seat(deaf, deaf->self, seating, 1);    // not the creator
+    g_seat(a, deaf->self, seating - 1u, 1);         // the one before it in that seat
+    a->generation++, g_seat(a, deaf->self, seating, 1), a->generation--;
+    g_seat(a, 0, seating, 1), g_seat(a, 5, seating, 1), g_seat(a, 200, seating, 1), g_seat(a, deaf->self, seating, 2);
+    g_say(b, deaf->self, 40), g_say(b, 0, 40), g_say(deaf, b->self, 40), g_say(deaf, 0, 40);
+    run(300);
+    CHECK(a->roster == 3 && b->roster == 3 && deaf->state == G_WAITING && deaf->got == 0 && b->got == 0);
+    // another player of the same house waits for it; one from elsewhere doesn't
+    a->deaf = 0;
+    Game *mate = enter(4, 101, 1, 0), *far = enter(5, 100, 1, 0);
+    run(1000);
+    CHECK(mate->state == G_HELLO && far->state == G_MEMBER);
+    run(9000);
+    CHECK(deaf->state == G_OVER && deaf->reason == (0x100 | COOP_HUB_NOT_SEATED));
+    CHECK(mate->state == G_MEMBER && a->roster == 15 && b->roster == 15);
+    // a seat that waits is given back when its game goes
+    g_leave(mate);
+    run(6000);
+    a->deaf = 1;
+    Game *gone = enter(6, 100, 1, 0);
+    run(500);
+    CHECK(gone->state == G_WAITING);
+    g_leave(gone), a->deaf = 0;
+    run(100);
+    Game *next = enter(7, 100, 1, 0);
+    run(500);
+    CHECK(next->state == G_MEMBER && next->self == gone->self);
+    // or starts again at the same address
+    g_leave(next);
+    run(6000);
+    a->deaf = 1;
+    Game *crashed = enter(8, 100, 1, 0);
+    run(500);
+    CHECK(crashed->state == G_WAITING);
+    crashed->quiet = 1, a->deaf = 0;
+    Game *back = enter(8, 100, 1, 0);
+    run(500);
+    CHECK(back->state == G_MEMBER);
+    done();
+}
+
+// Whoever was put out just before the room ended was not in it.
+static void test_kicked_opens_nothing(int crash) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(2050 - now % 50);
+    CHECK(b->state == G_MEMBER);
+    g_control(a, COOP_HUB_KICK, (uint8_t[]){b->self, a->seating[b->self - 1]}, 2);
+    if (crash) a->quiet = 1;
+    else g_leave(a);
+    run(crash ? 11500 : 300);
+    CHECK(relay_stats(relay).rooms == 1);
+    Game *evil = enter(3, 100, 1, 0);
+    evil->was = b->token, evil->opens = 8;
+    run(500);
+    CHECK(evil->state == G_OVER && evil->reason == RELAY_NO_ROOM);
+    done();
+}
+
+// A relay that isn't honest says "seated", but the joiner's link with the creator never came up.
+static void test_seated_by_the_relay_alone(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    a->deaf = 1;
+    Game *b = enter(2, 100, 1, 0);
+    run(500);
+    g_seat(a, b->self, a->seating[b->self - 1], 1);
+    run(2500);
+    CHECK(b->roster == 3 && b->state == G_WAITING);
+    done();
+}
+
+static Game *reopen(uint32_t ip, uint64_t token, unsigned generation) {
+    Game *g = enter(ip, 200, 1, 0);
+    g->was = token, g->opens = (uint16_t)generation;
+    return g;
+}
+
+// The creator goes, by itself or without a word, and one who was in the room opens it again.
+static void test_open_again(int crash) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0), *c = enter(3, 100, 1, 0), *left = enter(4, 100, 1, 0);
+    run(800);
+    CHECK(a->roster == 15);
+    g_leave(left);
+    run(6000);
+    Game *kicked = enter(5, 100, 1, 0);
+    run(800);
+    CHECK(kicked->state == G_MEMBER);
+    g_control(a, COOP_HUB_KICK, (uint8_t[]){kicked->self, a->seating[kicked->self - 1]}, 2);
+    run(6000);
+    a->deaf = 1;
+    Game *waited = enter(6, 100, 1, 0);         // it never had the creator's yes
+    run(500);
+    CHECK(waited->state == G_WAITING && kicked->state == G_OVER);
+    Game *early = reopen(7, b->token, 8);
+    run(800);
+    CHECK(early->state == G_OVER && early->reason == RELAY_NO_SPACE);   // the creator is still there
+    if (crash) a->quiet = 1;
+    else g_leave(a);
+    run(crash ? 11500 : 300);
+    CHECK(b->state == G_OVER && c->state == G_OVER && b->reason == (0x100u | (crash ? COOP_HUB_LOST : COOP_HUB_CLOSED)));
+    Game *c2 = enter(3, 200, 1, 0);             // it only joins, and waits for whoever opens the room
+    const uint64_t others[] = {left->token, kicked->token, waited->token, a->token, 12345, 0};
+    for (unsigned i = 0; i < 6; i++) {
+        Game *evil = reopen(20 + i, others[i] ? others[i] : 1, 8);
+        run(500);
+        CHECK(evil->state == G_OVER && evil->reason == RELAY_NOT_OFFERED);
+    }
+    Game *same = reopen(30, b->token, 7), *holder = enter(31, 100, 1, 1);
+    run(500);
+    CHECK(same->state == G_OVER && same->reason == RELAY_NOT_OFFERED);  // the generation before
+    CHECK(holder->state == G_OVER && holder->reason == RELAY_NO_SPACE); // the relay key doesn't help here
+    CHECK(c2->state == G_HELLO && relay_stats(relay).rooms == 1);
+    Game *b2 = reopen(2, b->token, 8);
+    run(1200);
+    CHECK(b2->state == G_MEMBER && b2->self == 1 && b2->generation == 8);
+    CHECK(c2->state == G_MEMBER && c2->generation == 8 && b2->roster == 3 && c2->roster == 3);
+    Game *second = reopen(8, c->token, 9);
+    run(500);
+    CHECK(second->state == G_OVER && second->reason == RELAY_NO_SPACE);
+    Game *friend = enter(9, 100, 1, 0);         // the invite is still good
+    run(500);
+    CHECK(friend->state == G_MEMBER);
+    // once more, over the links they have
+    g_leave(b2);
+    run(200);
+    c2->was = c2->token, c2->opens = 9, c2->nonce++, c2->state = G_OPENING, c2->said = 0;
+    friend->state = G_HELLO, friend->heard_creator = 0, friend->nonce++, friend->said = 0;
+    run(1200);
+    CHECK(c2->state == G_MEMBER && c2->self == 1 && c2->generation == 9);
+    CHECK(friend->state == G_MEMBER && friend->generation == 9 && c2->roster == 3);
+    // and nobody opens it: whoever waits is told
+    g_leave(c2);
+    run(25000);
+    Game *vain = enter(10, 100, 1, 0);
+    run(1000);
+    CHECK(vain->state == G_HELLO);
+    run(5000);
+    CHECK(vain->state == G_OVER && vain->reason == RELAY_NO_ROOM && relay_stats(relay).rooms == 0);
+    done();
+}
+
+static void test_open_again_on_a_bad_line(void) {
+    unsigned in = 0;
+    for (unsigned i = 0; i < 20; i++) {
+        begin(NULL);
+        seed = 100 + i;
+        Game *a = enter(1, 100, 1, 1);
+        run(500);
+        Game *b = enter(2, 100, 1, 0), *c = enter(3, 100, 1, 0);
+        run(800);
+        CHECK(b->state == G_MEMBER && c->state == G_MEMBER);
+        g_leave(a);
+        run(300);
+        lost_in_a_hundred = 10, twice_in_a_hundred = 10, late_ms = 80;
+        Game *c2 = enter(3, 200, 1, 0), *b2 = reopen(2, b->token, 8);
+        run(9000);
+        in += b2->state == G_MEMBER && c2->state == G_MEMBER && b2->roster == 3;
+        CHECK(relay_stats(relay).opened == 2 || b2->state != G_MEMBER);
+        done();
+    }
+    CHECK(in >= 18);
+    printf("  opened again at 10%% lost: %u of 20\n", in);
 }
 
 static void test_who_gets_in(void) {
@@ -194,7 +390,7 @@ static void test_path(void) {
     CHECK(relay_stats(relay).open_control == 2);
     // a new link from a member's address that never comes up doesn't touch the one in use
     Game ghost = {.address = b->address, .random = fake_random, .send = game_out};
-    memcpy(ghost.id, b->id, sizeof ghost.id);
+    memcpy(ghost.name, b->name, sizeof ghost.name);
     ghost.random(&ghost.nonce, 8);
     g_ask(&ghost);
     run(5);                                 // the answer is on its way: this one can read it
@@ -304,7 +500,7 @@ static void test_no_answer_to_made_up_addresses(void) {
     for (unsigned i = 0; i < 5000; i++) {   // ASKs from addresses nobody has, with guessed cookies
         Game g = {.address = (uint64_t)(rnd() | 1) << 16 | 5, .nonce = i, .cookie = rnd(), .random = fake_random,
                   .send = game_out};
-        strcpy(g.id, "R00M000000000001");
+        g_keys("R00M000000000001", 1, g.name, g.secret);
         unsigned had = count;
         g_ask(&g);
         in += net[had].size;
@@ -690,6 +886,13 @@ int main(int argc, char **argv) {
     }
     test_values();
     test_room();
+    test_seats();
+    test_seated_by_the_relay_alone();
+    test_kicked_opens_nothing(0);
+    test_kicked_opens_nothing(1);
+    test_open_again(0);
+    test_open_again(1);
+    test_open_again_on_a_bad_line();
     test_who_gets_in();
     test_path();
     test_replacing();
