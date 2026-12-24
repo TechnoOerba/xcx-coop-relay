@@ -52,6 +52,7 @@ typedef struct {
     uint32_t loss_ms;           // a game silent this long has left
     uint32_t hold_ms;           // a seat stays taken this long after its member left
     uint32_t alone_ms;          // a room whose creator is alone this long is closed
+    uint32_t reopen_ms;         // a room whose creator went waits this long for a member to open it again; 0: it is over
     const char *key;            // what a game needs to open a room; NULL: none are opened
     int (*random)(void *out, size_t size);      // the OS's random source; 1 on success
     void (*send)(void *context, uint64_t to, const uint8_t *datagram, size_t size);     // must not call back

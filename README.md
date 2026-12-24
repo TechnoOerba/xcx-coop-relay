@@ -29,6 +29,7 @@ send each other, which it can't read. It is piece 13 of the co-op plan, xcx-reco
 | `room_kilobytes_per_second` | 4000 | What one room may forward. A placeholder until it is measured with the game |
 | `all_kilobytes_per_second` | 12000 | What all rooms together may forward: a cap on the server's traffic, but for the small messages of joining and staying |
 | `close_empty_after_minutes` | 120 | When a room whose creator is alone is closed |
+| `reopen_seconds` | 0 | How long a room whose creator left waits for another player to open it again. 0: the room is over at once. No game can open one again yet, so anything else only keeps joiners waiting; 60 is meant for when they can |
 | `log_seconds` | 60 | How often a line of counts is printed; 0 for never |
 
 A comment needs a line of its own. A forwarded datagram counts as 60 bytes more than its size and as at least 300, since a

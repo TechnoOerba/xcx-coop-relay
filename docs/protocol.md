@@ -111,7 +111,7 @@ link and with the same header as above:
 | 4 `NO` | relay | that nonce (8), reason (1) | Not opened |
 
 `OPEN` may be repeated until it is answered; one of the wrong length is not. A name stays taken for 10 seconds after its room
-ended, or 60 when it may be opened again (reason 3). The relay can't check that a name belongs to a room id, so somebody with
+ended, or `reopen_seconds` when it may be opened again (reason 3). The relay can't check that a name belongs to a room id, so somebody with
 the relay key who saw a name can take it once the room is gone. That blocks the room and nothing else. A wrong relay key counts as four joins of that address.
 
 **The relay key is shared**, so it doesn't prove which end is the server. Somebody who has it and controls the creator's path
@@ -120,8 +120,11 @@ and end it, but not read the game. A server whose key is known to everyone offer
 
 ## Opening a room again
 
+The setting `reopen_seconds` turns this on. It is 0 by default, since no game sends `REOPEN` yet: the room is over when its
+creator goes, whoever asks for it is told `NO` with reason 1, and `REOPEN` is told `NO` with reason 4.
+
 When the creator leaves or is lost, the room ends for everybody. If others were in it, the relay keeps its name and link
-secret for 60 seconds, and one of them may open the next generation. It needs no relay key. It asks for a link with
+secret for that time (60 seconds are meant), and one of them may open the next generation. It needs no relay key. It asks for a link with
 service 1, or uses the one it has, and says in it:
 
 | First byte | From | Then | Meaning |
@@ -135,7 +138,7 @@ word). Who should be the one is for the games to agree on.
 
 The others ask for a link and say `HELLO`, and get a seat once the room is open. Until then the relay doesn't answer it,
 and keeps every link that it still hears from; one that is silent for 11 seconds is closed. Whoever has a link when the
-60 seconds are over is told `NO` with reason 1. The room counts for the address of whoever opened it last.
+time is over is told `NO` with reason 1. The room counts for the address of whoever opened it last.
 
 ## Reasons of `NO`
 

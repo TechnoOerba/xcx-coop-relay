@@ -77,6 +77,7 @@ static void run(unsigned ms) {
 static const char KEY[] = "a key for the tests";
 static void begin(const RelayConfig *with) {
     RelayConfig c = with ? *with : relay_defaults();
+    if (!with) c.reopen_ms = 60000;
     if (!with) c.joins_per_minute = 1000, c.links_per_second = 1000, c.connecting_per_ip = 100, c.rooms_per_ip = 100;
     if (!c.key) c.key = KEY;
     c.random = fake_random, c.send = relay_out;
@@ -263,6 +264,26 @@ static Game *reopen(uint32_t ip, uint64_t token, unsigned generation) {
     return g;
 }
 
+// As a server is until it is set up otherwise: the room is over when its creator goes, and joiners hear that at once.
+static void test_over_for_good(void) {
+    RelayConfig config = relay_defaults();
+    begin(&config);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(800);
+    CHECK(a->roster == 3 && b->state == G_MEMBER);
+    g_leave(a);
+    run(300);
+    Game *late = enter(3, 100, 1, 0), *again = reopen(4, b->token, 8);
+    run(500);
+    CHECK(late->state == G_OVER && late->reason == RELAY_NO_ROOM);
+    CHECK(again->state == G_OVER && again->reason == RELAY_NO_ROOM);
+    run(11000);
+    CHECK(relay_stats(relay).rooms == 0);
+    done();
+}
+
 // The creator goes, by itself or without a word, and one who was in the room opens it again.
 static void test_open_again(int crash) {
     begin(NULL);
@@ -335,7 +356,7 @@ static void test_open_again(int crash) {
 // Rooms count for whoever opened them last.
 static void test_open_again_counts(void) {
     RelayConfig c = relay_defaults();
-    c.rooms_per_ip = 1, c.joins_per_minute = 1000;
+    c.rooms_per_ip = 1, c.joins_per_minute = 1000, c.reopen_ms = 60000;
     begin(&c);
     Game *a = enter(1, 100, 1, 1), *own = enter(3, 100, 2, 1);
     run(500);
@@ -916,6 +937,7 @@ int main(int argc, char **argv) {
     test_seated_by_the_relay_alone();
     test_kicked_opens_nothing(0);
     test_kicked_opens_nothing(1);
+    test_over_for_good();
     test_open_again(0);
     test_open_again(1);
     test_open_again_counts();

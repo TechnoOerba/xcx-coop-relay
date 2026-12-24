@@ -69,7 +69,7 @@ static int address(const char *text, uint32_t *ip4) {
 }
 
 static int set(Settings *s, const char *name, const char *value) {
-    unsigned kb, minutes;
+    unsigned kb, minutes, seconds;
     if (!strcmp(name, "listen")) return address(value, &s->ip4);
     if (!strcmp(name, "port")) return number(value, 0, 65535, &s->port);
     if (!strcmp(name, "rooms")) return number(value, 1, 10000, &s->relay.rooms);
@@ -84,6 +84,8 @@ static int set(Settings *s, const char *name, const char *value) {
         return number(value, 10, 4000000, &kb) && (s->relay.all_bytes = kb * 1000, 1);
     if (!strcmp(name, "close_empty_after_minutes"))
         return number(value, 1, 10000, &minutes) && (s->relay.alone_ms = minutes * 60000, 1);
+    if (!strcmp(name, "reopen_seconds"))
+        return number(value, 0, 3600, &seconds) && (s->relay.reopen_ms = seconds * 1000, 1);
     if (!strcmp(name, "key")) {
         size_t n = strlen(value);
         if (n < RELAY_KEY_MIN || n > RELAY_KEY_MAX) return 0;

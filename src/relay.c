@@ -14,8 +14,6 @@ enum {
     SILENT_MS = 3000,           // and one whose game has not begun it, by then
     SEAT_MS = 10000,            // a link whose game has no seat by then is closed
     GRACE_MS = 1000,            // the hub notices a silent member first, and says so
-    REOPEN_MS = 60000,          // a room whose creator went waits this long for a member to open it again. The games give
-                                // up after 30 s of their own, and may begin to count later
     JOINERS = 4096,             // network addresses whose joins are counted, in groups of WAYS
     WAYS = 4,
     BUCKETS = 4096,             // of the connections, by address
@@ -215,7 +213,7 @@ static void to_hub(Room *room, uint64_t from, const uint8_t *message, size_t siz
 }
 
 // Whether the room has ended, but may still be opened again.
-static int waits(const Room *room) { return room->hub.ended && room->members; }
+static int waits(const Room *room) { return room->hub.ended && room->members && room->relay->config.reopen_ms; }
 
 // The game of the link in use is gone: its hub is told in its name, so that its seat doesn't wait for the hub's own
 // clock, and nobody who sends with its address can keep the seat.
@@ -465,7 +463,7 @@ static void room_free(Relay *r, Room *room) {
 
 static void room_tick(Relay *r, Room *room) {
     if (room->ended) {
-        if (r->now >= room->ended + (waits(room) ? REOPEN_MS : r->config.loss_ms)) room_free(r, room);
+        if (r->now >= room->ended + (waits(room) ? r->config.reopen_ms : r->config.loss_ms)) room_free(r, room);
         return;
     }
     note_members(room);
@@ -529,7 +527,7 @@ static void reopen_room(Conn *c, const uint8_t *body, size_t size) {
         say_no(r, c->address, nonce, RELAY_NO_SPACE, c->now.link);
         return;
     }
-    if (!was || capacity < 2 || capacity > COOP_MAX_PEERS || generation == room->hub.config.generation ||
+    if (!was || !r->config.reopen_ms || capacity < 2 || capacity > COOP_MAX_PEERS || generation == room->hub.config.generation ||
         !room_begin(room, c->address, nonce, capacity, (uint16_t)generation)) {
         say_no(r, c->address, nonce, RELAY_NOT_OFFERED, c->now.link);
         return;
