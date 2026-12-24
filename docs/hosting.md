@@ -22,7 +22,7 @@ The commands below are for Debian 12 and Ubuntu 22.04 or newer, as root (put `su
 machine's processor (x86-64 or ARM) and checks that it arrived whole:
 
 ```sh
-apt install -y curl
+apt update && apt install -y curl
 NAME=coop-relay-linux-$(uname -m).tar.gz
 FROM=https://github.com/TechnoOerba/xcx-coop-relay/releases/latest/download
 curl -fLO $FROM/$NAME && curl -fLO $FROM/SHA256SUMS
@@ -135,7 +135,7 @@ A new version of the game may need a new version of the server. When the two don
 In place of the download in step 1, with the same result:
 
 ```sh
-apt install -y clang python3 git
+apt update && apt install -y clang python3 git
 git clone https://github.com/TechnoOerba/xcx-coop-relay coop-relay
 cd coop-relay
 python3 tools/build.py --test
