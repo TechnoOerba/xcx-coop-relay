@@ -1,4 +1,4 @@
-// The relay server: one UDP socket, one thread, and the settings (docs/hosting.md). Everything else is in relay.c.
+// The relay server: one UDP socket, one thread, and the settings (README.md). Everything else is in relay.c.
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -14,6 +14,7 @@ static int random_bytes(void *out, size_t n) {
     return BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 }
 static uint64_t now_ms(void) { return GetTickCount64(); }
+static void rest(void) { Sleep(20); }
 #else
 #include <sys/random.h>
 static int random_bytes(void *out, size_t n) {
@@ -31,6 +32,7 @@ static uint64_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
+static void rest(void) { nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL); }
 #endif
 
 enum { TICK_MS = 50, WAIT_MS = 20, SOCKET_BUFFER = 8 << 20 };
@@ -73,6 +75,8 @@ static int set(Settings *s, const char *name, const char *value) {
     if (!strcmp(name, "rooms")) return number(value, 1, 10000, &s->relay.rooms);
     if (!strcmp(name, "rooms_per_address")) return number(value, 1, 10000, &s->relay.rooms_per_ip);
     if (!strcmp(name, "joins_per_minute")) return number(value, 1, 6000, &s->relay.joins_per_minute);
+    if (!strcmp(name, "joining_at_once")) return number(value, 2, 10000, &s->relay.connecting);
+    if (!strcmp(name, "links_per_second")) return number(value, 1, 1000, &s->relay.links_per_second);
     if (!strcmp(name, "log_seconds")) return number(value, 0, 86400, &s->log_seconds);
     if (!strcmp(name, "room_kilobytes_per_second"))
         return number(value, 10, 1000000, &kb) && (s->relay.room_bytes = kb * 1000, 1);
@@ -99,6 +103,11 @@ static int settings(Settings *s, const char *path) {
         return 0;
     }
     for (int n = 1; fgets(line, sizeof line, f); n++) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            fprintf(stderr, "%s, line %d: too long\n", path, n);
+            fclose(f);
+            return 0;
+        }
         char *p = line + strspn(line, " \t"), *end = p + strlen(p);
         while (end > p && strchr(" \t\r\n", end[-1])) *--end = 0;
         if (!*p || *p == '#') continue;
@@ -108,14 +117,17 @@ static int settings(Settings *s, const char *path) {
             value += strspn(value, " \t");
             while (stop_at > p && strchr(" \t", stop_at[-1])) *--stop_at = 0;
         }
-        if (!value || !set(s, p, value)) {
+        // a comment behind a value would be taken for part of it, of the key without a word
+        if (!value || strstr(value, " #") || strstr(value, "\t#") || !set(s, p, value)) {
             fprintf(stderr, "%s, line %d: not a setting, or not a value it can have\n", path, n);
             fclose(f);
             return 0;
         }
     }
+    int bad = ferror(f);
     fclose(f);
-    return 1;
+    if (bad) fprintf(stderr, "can't read the settings file %s\n", path);
+    return !bad;
 }
 
 static void report(const RelayStats *s) {
@@ -154,14 +166,17 @@ int main(int argc, char **argv) {
     printf("listening on UDP port %u; %s\n", plat_udp_port(u),
            s.relay.key ? "games with the key can open rooms" : "no key is set, so no rooms can be opened");
     fflush(stdout);
-    int failed = 0, errors = 0;
+    int failed = 0;
+    uint64_t worked = ticked;       // when the socket last did
     while (!stopping) {
         uint64_t from;
         int n = plat_udp_recv(u, &from, buf, RELAY_DATAGRAM, WAIT_MS);
         uint64_t now = now_ms();
-        errors = n < 0 ? errors + 1 : 0;
-        if (errors > 100) failed = 1;
-        if (failed) break;
+        if (n >= 0) worked = now;
+        else if (now - worked >= 10000) {
+            failed = 1;
+            break;
+        } else rest();
         if (n > 0) relay_receive(r, from, buf, (size_t)n, now);
         if (now - ticked >= TICK_MS) relay_tick(r, now), ticked = now;
         if (s.log_seconds && now - told >= s.log_seconds * 1000ull) {

@@ -77,7 +77,7 @@ static void run(unsigned ms) {
 static const char KEY[] = "a key for the tests";
 static void begin(const RelayConfig *with) {
     RelayConfig c = with ? *with : relay_defaults();
-    if (!with) c.joins_per_minute = 1000, c.connecting_per_ip = 100, c.rooms_per_ip = 100;
+    if (!with) c.joins_per_minute = 1000, c.links_per_second = 1000, c.connecting_per_ip = 100, c.rooms_per_ip = 100;
     if (!c.key) c.key = KEY;
     c.random = fake_random, c.send = relay_out;
     now = 1000000, count = games = longest = 0, lost_in_a_hundred = twice_in_a_hundred = late_ms = 0;
@@ -338,7 +338,7 @@ static void test_limits(void) {
     for (unsigned i = 0; i < 10; i++) CHECK(many[i]->reason == RELAY_NO_ROOM);
     for (unsigned i = 0; i < 10; i++) many[i] = enter(5, (uint16_t)(100 + i), 0, 0), many[i]->wrong_secret = 1, run(600);
     for (unsigned i = 0; i < 10; i++) busy += many[i]->reason == RELAY_BUSY, in += many[i]->reason >= 0x300;
-    CHECK(in == 2 && busy == 8);            // six at once from one address, and a wrong secret counts four
+    CHECK(in == 6 && busy == 4);            // six at once from one address, then one per ten seconds
     run(31000);
     Game *late = enter(5, 200, 0, 0);
     run(500);
@@ -437,6 +437,169 @@ static void test_all_rooms_budget(void) {   // two rooms that each stay in their
     done();
 }
 
+static void test_joining_can_not_be_blocked(void) {     // forty addresses that ask to open rooms and then say nothing
+    RelayConfig c = relay_defaults();
+    c.connecting = 32;
+    begin(&c);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    static Game silent[160];
+    unsigned in = 0, tried = 0, most = 0;
+    for (unsigned t = 0; t < 100; t++) {
+        for (unsigned k = 0; k < 160; k++) {
+            Game *s = &silent[k];
+            *s = (Game){.address = (uint64_t)(1000 + k / 4) << 16 | k, .random = fake_random, .send = game_out, .key = KEY};
+            s->nonce = t / 4 * 1000 + k + 1;
+            uint8_t body[RELAY_ASK_SIZE] = {RELAY_ASK, RELAY_CREATE}, out[RELAY_DATAGRAM];
+            g_put64(body + RELAY_ASK_NONCE, s->nonce);
+            relay_receive(relay, s->address, out, g_frame(s, COOP_WIRE_LINK, 0, 0, 0, body, sizeof body, out), now);
+            g_put64(body + RELAY_ASK_COOKIE, g_get64(net[count - 1].bytes + COOP_WIRE_HEADER + RELAY_CHALLENGE_COOKIE));
+            relay_receive(relay, s->address, out, g_frame(s, COOP_WIRE_LINK, 0, 0, 0, body, sizeof body, out), now);
+        }
+        if (relay_stats(relay).connecting > most) most = relay_stats(relay).connecting;
+        if (t % 20 == 10) {
+            Game *b = enter(2 + t, 100, 1, 0);
+            run(500);
+            tried++, in += b->state == G_MEMBER;
+            if (b->state == G_MEMBER) g_leave(b);
+        } else run(250);
+    }
+    CHECK(most == 16);
+    CHECK(in == tried && a->state == G_MEMBER);
+    run(12000);
+    CHECK(relay_stats(relay).connecting == 0);
+    done();
+}
+
+// Asks to open a room, twice as a game would, and says nothing after. 1 when the relay answered GO.
+static int ask_only(uint64_t address, uint64_t nonce) {
+    Game s = {.address = address};
+    uint8_t body[RELAY_ASK_SIZE] = {RELAY_ASK, RELAY_CREATE}, out[RELAY_DATAGRAM];
+    g_put64(body + RELAY_ASK_NONCE, nonce);
+    count = 0;
+    relay_receive(relay, address, out, g_frame(&s, COOP_WIRE_LINK, 0, 0, 0, body, sizeof body, out), now);
+    g_put64(body + RELAY_ASK_COOKIE, g_get64(net[0].bytes + COOP_WIRE_HEADER + RELAY_CHALLENGE_COOKIE));
+    count = 0;
+    relay_receive(relay, address, out, g_frame(&s, COOP_WIRE_LINK, 0, 0, 0, body, sizeof body, out), now);
+    return count && net[0].bytes[COOP_WIRE_HEADER] == RELAY_GO;
+}
+
+static void test_links_a_second(void) {
+    RelayConfig c = relay_defaults();
+    c.links_per_second = 9;
+    begin(&c);
+    unsigned begun = 0;
+    for (unsigned i = 0; i < 50; i++) begun += (unsigned)ask_only((uint64_t)(100 + i) << 16 | 1, i + 1);
+    CHECK(begun <= 9 && begun >= 3);
+    for (unsigned i = 0; i < 10; i++) run(1000), ask_only((uint64_t)(200 + i) << 16 | 1, 1);
+    run(2900);
+    CHECK(relay_stats(relay).connecting == 1);      // the last one; the others were silent for 3 seconds
+    run(300);
+    CHECK(relay_stats(relay).connecting == 0);
+    begun = 0;
+    for (unsigned t = 0; t < 40; t++, run(250))
+        for (unsigned i = 0; i < 10; i++) begun += (unsigned)ask_only((uint64_t)(1000 + t * 10 + i) << 16 | 1, 1);
+    CHECK(begun >= 25 && begun <= 34);              // three a second to open rooms, for ten seconds
+    done();
+}
+
+static void test_tiny_and_greedy(void) {
+    RelayConfig c = relay_defaults();
+    c.room_bytes = 300000, c.all_bytes = 600000;
+    begin(&c);
+    Game *g[4][4];
+    for (unsigned r = 0; r < 4; r++) g[r][0] = enter(1 + r, 1, r, 1);
+    run(500);
+    for (unsigned p = 1; p < 4; p++) {
+        for (unsigned r = 0; r < 4; r++) g[r][p] = enter(10 * p + r, 1, r, 0);
+        run(800);
+    }
+    for (unsigned r = 0; r < 4; r++) CHECK(g[r][0]->roster == 15);
+    uint64_t had = relay_stats(relay).forwarded;
+    for (unsigned t = 0; t < 100; t++) {        // one game, as many of the smallest to everyone as it can
+        for (unsigned k = 0; k < 100; k++) g_say(g[0][0], 0, 17);
+        run(50);
+    }
+    unsigned per_second = (unsigned)((relay_stats(relay).forwarded - had) / 5);
+    CHECK(per_second > 700 && per_second < 1400);       // 300 kB a second is 1,000 of them, whatever their size
+    run(2000);
+    unsigned quiet = g[3][1]->got, mate = g[0][2]->from[2];
+    for (unsigned t = 0; t < 200; t++) {        // three rooms ask for all they can get; in the first, one game does
+        for (unsigned r = 0; r < 3; r++)
+            for (unsigned k = 0; k < 20; k++) g_say(g[r][0], 0, 1000);
+        g_say(g[0][1], 3, 400);                 // a modest one beside it
+        // and a room whose one talking game needs more than its own part, but not more than the room's
+        for (unsigned k = 0; k < 10; k++) g_say(g[3][0], 2, 400);
+        run(50);
+    }
+    CHECK(g[3][1]->got - quiet == 2000);
+    CHECK(g[0][2]->from[2] - mate == 200);
+    CHECK(relay_stats(relay).over_budget > 5000);
+    done();
+}
+
+static void test_control_flood(void) {
+    begin(NULL);
+    Game *a = enter(1, 100, 1, 1);
+    run(500);
+    Game *b = enter(2, 100, 1, 0);
+    run(800);
+    unsigned had = count;
+    for (unsigned i = 0; i < 2000; i++) g_control(b, COOP_HUB_ALIVE, NULL, 0);
+    run(5);
+    unsigned answers = 0;
+    for (unsigned i = 0; i < count; i++) answers += !net[i].up && net[i].address == b->address;
+    CHECK(had < 50 && answers > 10 && answers <= 45);
+    run(3000);
+    CHECK(b->state == G_MEMBER && a->roster == 3);
+    for (unsigned i = 0; i < 6; i++) {          // takes and leaves one seat after the other
+        g_control(b, COOP_HUB_END, (uint8_t[]){COOP_HUB_LEFT}, 1);
+        b->state = G_HELLO, b->nonce++;
+        g_hello(b);
+        run(300);
+    }
+    CHECK(b->state != G_MEMBER);
+    b->state = G_OVER;
+    Game *c = enter(3, 100, 1, 0), *d = enter(4, 100, 1, 0);
+    run(1000);
+    CHECK(c->state == G_MEMBER && d->state == G_MEMBER);
+    done();
+}
+
+static void test_forged_alerts(void) {          // from a joiner's address, while its link comes up
+    RelayConfig c = relay_defaults();
+    begin(&c);
+    enter(1, 100, 1, 1);
+    run(500);
+    for (unsigned i = 0; i < 7; i++) {
+        Game *b = enter(2, (uint16_t)(100 + i), 1, 0);
+        while (b->state == G_ASKING) run(5);
+        for (unsigned k = 0; k < 12; k++) {
+            uint8_t alert[15] = {21, 254, 253, 0, 0, 0, 0, 0, 0, 0, (uint8_t)(9 + k), 0, 2, 2, 40}, out[RELAY_DATAGRAM];
+            relay_receive(relay, b->address, out, g_frame(b, COOP_WIRE_LINK, 0, 0, 0, alert, sizeof alert, out), now);
+            run(5);
+        }
+        run(500);
+        CHECK(b->state == G_MEMBER);
+        if (b->state == G_MEMBER) g_leave(b);
+        run(6000);
+    }
+    done();
+}
+
+static void test_many_guess_together(void) {    // the count of joins holds with more addresses than places for them
+    RelayConfig c = relay_defaults();
+    c.links_per_second = 60000, c.connecting = 60000, c.joins_per_minute = 2;
+    begin(&c);
+    unsigned begun = 0;
+    for (unsigned turn = 0; turn < 3; turn++)
+        for (unsigned ip = 1; ip <= 6000; ip++)
+            begun += (unsigned)ask_only((uint64_t)(ip * 7919u) << 16 | (turn + 1), 0);
+    CHECK(begun > 6000 && begun <= 2 * 4096);
+    count = 0;
+    done();
+}
+
 static double seconds(void) {
     struct timespec t;
     timespec_get(&t, TIME_UTC);
@@ -487,6 +650,12 @@ int main(int argc, char **argv) {
     test_many(5, 5, 80, 4);
     test_many(20, 10, 80, 5);
     test_all_rooms_budget();
+    test_joining_can_not_be_blocked();
+    test_links_a_second();
+    test_tiny_and_greedy();
+    test_control_flood();
+    test_forged_alerts();
+    test_many_guess_together();
     test_noise();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;

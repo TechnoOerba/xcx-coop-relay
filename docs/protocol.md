@@ -61,7 +61,11 @@ A game that has a seat keeps its link until a new one **for the same room** is u
 its seat, asking for anything else from that address is answered `NO` (busy). So somebody on a member's path can't put
 it out unless they also hold that room's id. A game that opens another room uses a new port.
 
-A link whose game has no seat for 10 seconds is closed.
+A link whose game has no seat for 10 seconds is closed, and one that isn't begun within 3 seconds of `GO`. A link is good for
+one seat: a game that left, was kicked or was lost asks for a new link. The relay reads 20 control messages a second from one
+game and drops the rest. Kicking doesn't keep anybody out who still has the invite: they can join again.
+
+The relay ignores a DTLS alert that comes openly (epoch 0), since anybody could have sent it; the game should do the same.
 
 ## Opening a room
 
@@ -76,7 +80,14 @@ link and with the same header as above:
 | 6 `OPENED` | relay | that nonce (8) | It is open; say `HELLO` in this same link |
 | 4 `NO` | relay | that nonce (8), reason (1) | Not opened |
 
-`OPEN` may be repeated until it is answered. This part is still under discussion on xcx-recomp#396.
+`OPEN` may be repeated until it is answered; one of the wrong length is not. An id stays taken for 10 seconds after its room
+ended (reason 3). A wrong relay key counts as four joins of that address.
+
+**The relay key is shared**, so it doesn't prove which end is the server. Somebody who has it and controls the creator's path
+can pose as the relay while the room is opened, and learn the room id. With it they can join the room's hub, disturb the
+room and end it, but not read the game. A server whose key is known to everyone offers its creators no more than that.
+
+ This part is still under discussion on xcx-recomp#396.
 
 ## Reasons of `NO`
 
@@ -90,7 +101,7 @@ link and with the same header as above:
 ## What somebody on the path can do
 
 Drop or delay, as anywhere; see addresses, sizes and which of a relay's rooms a game asks for by its name. They can't read
-or repeat a control message, or read the game. A forwarded datagram with a made-up source is dropped by the receiver's pair
+or repeat a control message, or read the game (but see the relay key, above). A forwarded datagram with a made-up source is dropped by the receiver's pair
 link.
 Somebody who has the room id and controls a joiner's path can pose as the relay to it, and gains no more than that.
 

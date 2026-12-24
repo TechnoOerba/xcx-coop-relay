@@ -24,9 +24,15 @@ send each other, which it can't read. It is piece 13 of the co-op plan, xcx-reco
 | `rooms` | 64 | Rooms at once |
 | `rooms_per_address` | 4 | Rooms opened from one network address |
 | `joins_per_minute` | 20 | Joins from one network address |
+| `joining_at_once` | 256 | Joins under way in all; those that open rooms may be half of them |
+| `links_per_second` | 30 | Joins begun in all, a third as many again to open rooms. Each takes some milliseconds of the server |
 | `room_kilobytes_per_second` | 4000 | What one room may forward. A placeholder until it is measured with the game |
-| `all_kilobytes_per_second` | 12000 | What all rooms together may forward: a cap on the server's traffic |
+| `all_kilobytes_per_second` | 12000 | What all rooms together may forward: a cap on the server's traffic, but for the small messages of joining and staying |
 | `close_empty_after_minutes` | 120 | When a room whose creator is alone is closed |
 | `log_seconds` | 60 | How often a line of counts is printed; 0 for never |
+
+A comment needs a line of its own. A forwarded datagram counts as 60 bytes more than its size and as at least 300, since a
+small one costs the server as much work as a large one. When there is not enough for all, every room gets an equal part
+of what the server forwards and every player an equal part of the room's; what somebody leaves unused goes to the others.
 
 The log holds counts only: no addresses, no room ids, no key.

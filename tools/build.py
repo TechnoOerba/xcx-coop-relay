@@ -48,7 +48,7 @@ def build(name, sources, extra=(), linux=None, libs=()):
         objects = list(pool.map(one, [*sources, *library]))
     out = ROOT / 'build' / (name + ('.exe' if windows else '-linux' if linux else ''))
     link = ['-fuse-ld=lld'] if linux else []
-    libs = ['-lws2_32', '-lbcrypt'] if windows else []
+    libs = [*libs, *(['-lws2_32', '-lbcrypt'] if windows else [])]
     subprocess.run([cc, *target, *link, *extra, *objects, '-o', str(out), *libs], check=True, env=env)
     return out
 
@@ -66,13 +66,22 @@ def main():
                              linux=a.linux)
         check = build('relay_check', [ROOT / 'tests' / 'relay_check.c', *CORE], linux=a.linux)
         if a.linux:
-            print(check)
+            print(check, socket_check, memory_checked(a.linux), sep='\n')
             return
         for args in ([], ['measure']):
             r = subprocess.run([str(check), *args])
             if r.returncode:
                 sys.exit(f'the tests failed ({r.returncode})')
         over_sockets(server, socket_check)
+
+
+def memory_checked(linux):
+    """The tests for Linux with AddressSanitizer: clang's checks, with the runtime of the GCC in that system."""
+    runtime = next(Path(linux).glob('usr/lib/gcc/x86_64-linux-gnu/*/libasan.a'))
+    return build('relay_asan', [ROOT / 'tests' / 'relay_check.c', *CORE], linux=linux,
+                 extra=['-fsanitize=address', '-fno-omit-frame-pointer'],
+                 libs=['-fno-sanitize=address', '-rdynamic', '-Wl,--whole-archive', str(runtime), '-Wl,--no-whole-archive',
+                       '-lpthread', '-ldl', '-lrt', '-lm', '-lstdc++', '-lgcc_s'])
 
 
 def over_sockets(server, check):
